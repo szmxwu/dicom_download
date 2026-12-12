@@ -42,6 +42,7 @@ import pydicom
 from pydicom.dataset import FileDataset
 
 from src.core.preview import _LazyReorientedData
+from src.core.volume_io import seekable_nifti
 from src.utils.offload import run_cpu_bound
 
 if TYPE_CHECKING:
@@ -372,6 +373,11 @@ def normalize_and_save_npz(nii_path_or_img, npz_path: str) -> None:
         img = nii_path_or_img
     else:
         img = nib.load(nii_path_or_img)
+    with seekable_nifti(img) as source:
+        _write_npz_planes(source, npz_path)
+
+
+def _write_npz_planes(img, npz_path):
     if len(img.shape) < 3:
         raise ValueError(f"NIfTI data must be at least 3D, got shape={img.shape}")
 
@@ -2216,7 +2222,7 @@ def convert_with_python_libs(
         slice_info: List[Tuple[float, str, FileDataset, Optional[List[float]]]] = []
         for filepath in dicom_files:
             try:
-                dcm = pydicom.dcmread(filepath, force=True, stop_before_pixels=modality == 'CT')
+                dcm = pydicom.dcmread(filepath, force=True, stop_before_pixels=True)
                 if hasattr(dcm, 'ImagePositionPatient'):
                     ipp = [float(v) for v in dcm.ImagePositionPatient]
                     z_pos = ipp[2]
@@ -2244,7 +2250,15 @@ def convert_with_python_libs(
             slice_info.sort(key=lambda x: x[0])
 
         slice_loader = None
-        if modality == 'CT':
+        # The common monochrome single-frame MR case can use the same bounded
+        # writer as CT. Keep the legacy mixed-matrix and multiframe behavior.
+        simple_stack = all(
+            int(getattr(header, 'NumberOfFrames', 1) or 1) == 1
+            and int(getattr(header, 'SamplesPerPixel', 1) or 1) == 1
+            and hasattr(header, 'Rows') and hasattr(header, 'Columns')
+            for _, _, header, _ in slice_info
+        ) and len({(entry[2].Rows, entry[2].Columns) for entry in slice_info}) == 1
+        if modality == 'CT' or simple_stack:
             shapes = {(int(entry[2].Rows), int(entry[2].Columns)) for entry in slice_info}
             if len(shapes) != 1 or min(next(iter(shapes))) <= 0:
                 return {'success': False, 'error': 'Mixed CT pixel matrices; original DICOM retained'}
@@ -2253,7 +2267,7 @@ def convert_with_python_libs(
                 floor = max(0, getattr(client, '_download_low_watermark_gb', 0)) * 1024**3
                 required = floor + 3 * math.prod(shape) * np.dtype(np.float32).itemsize + 2 * 1024**2
                 if shutil.disk_usage(series_dir).free < required:
-                    return {'success': False, 'error': 'Insufficient CT scratch space; original DICOM retained'}
+                    return {'success': False, 'error': 'Insufficient scratch space; original DICOM retained'}
                 scratch = tempfile.TemporaryFile(dir=series_dir)
                 scratch_volume = np.memmap(scratch, mode='w+', dtype=np.float32, shape=shape, order='F')
                 volume = scratch_volume
@@ -2262,11 +2276,11 @@ def convert_with_python_libs(
 
             for index, (_, filepath, header, _) in enumerate(slice_info):
                 ds = pydicom.dcmread(filepath, force=True)
-                if str(getattr(ds, 'SOPInstanceUID', '')) != str(header.SOPInstanceUID):
-                    return {'success': False, 'error': 'CT source changed during conversion; original DICOM retained'}
+                if str(getattr(ds, 'SOPInstanceUID', '')) != str(getattr(header, 'SOPInstanceUID', '')):
+                    return {'success': False, 'error': 'Source changed during conversion; original DICOM retained'}
                 plane = ds.pixel_array
                 if plane.shape != shape[:2]:
-                    return {'success': False, 'error': 'Mixed CT pixel matrices; original DICOM retained'}
+                    return {'success': False, 'error': 'Unexpected pixel matrix; original DICOM retained'}
                 volume[:, :, index] = apply_photometric(apply_rescale(plane, ds), ds)
                 del ds, plane
             if scratch_volume is not None:
@@ -2279,7 +2293,8 @@ def convert_with_python_libs(
             slices: List[np.ndarray] = []
             valid_info: List[Tuple[float, str, FileDataset, Optional[List[float]]]] = []
             for entry in slice_info:
-                _, _, dcm, ipp = entry
+                _, filepath, _, ipp = entry
+                dcm = pydicom.dcmread(filepath, force=True)
                 if hasattr(dcm, 'pixel_array'):
                     pixel_data = dcm.pixel_array
                     pixel_data = apply_rescale(pixel_data, dcm)
@@ -2303,6 +2318,10 @@ def convert_with_python_libs(
                 slices = [slices[i] for i in keep_idx]
                 valid_info = [valid_info[i] for i in keep_idx]
             volume = np.stack(slices, axis=2)
+            del slices, pixel_data, dcm
+
+            def slice_loader(index):
+                return pydicom.dcmread(valid_info[index][1], force=True)
 
         positions: List[np.ndarray] = [
             np.array(entry[3], dtype=np.float64) for entry in valid_info if entry[3] is not None

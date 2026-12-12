@@ -10,6 +10,8 @@ import os
 import re
 import json
 import logging
+import math
+import zipfile
 import numpy as np
 import nibabel as nib
 from PIL import Image, ImageDraw, ImageFont
@@ -1275,7 +1277,6 @@ def _canonical_triplane_slices(img):
         spatial = [slice(None), slice(None), slice(None)]
         spatial[axis] = index
         data = np.asarray(img_canonical.dataobj[tuple(spatial) + trailing])
-        data = np.squeeze(data)
         if data.ndim != 2:
             raise ValueError(f'Expected a 2D triplane slice, got shape={data.shape}')
         return data.astype(np.float32, copy=False)
@@ -1290,6 +1291,52 @@ def _canonical_triplane_slices(img):
         np.transpose(sagittal, (1, 0))[::-1, ::-1],
         np.transpose(coronal, (1, 0))[::-1, ::-1],
     )
+
+
+def _npz_triplane_slices(path):
+    """Stream data.npy in storage order, retaining only three central planes."""
+    with zipfile.ZipFile(path) as archive:
+        names = [name for name in archive.namelist() if name.endswith('.npy')]
+        name = 'data.npy' if 'data.npy' in names else names[0]
+        with archive.open(name) as stream:
+            version = np.lib.format.read_magic(stream)
+            reader = {(1, 0): np.lib.format.read_array_header_1_0,
+                      (2, 0): np.lib.format.read_array_header_2_0}[version]
+            shape, fortran, dtype = reader(stream)
+            if (len(shape) < 3 or min(shape) <= 0 or dtype.kind not in 'biuf'
+                    or math.prod(shape) * dtype.itemsize != archive.getinfo(name).file_size - stream.tell()):
+                raise ValueError('Invalid NPZ pixel array')
+            z, y, x = shape[:3]
+            if (y * x + z * y + z * x) * 4 > 256 * 1024**2:
+                raise ValueError('NPZ preview planes exceed memory budget')
+            axial = np.empty((y, x), np.float32)
+            sagittal = np.empty((z, y), np.float32)
+            coronal = np.empty((z, x), np.float32)
+            # Read bounded strips. For 4D inputs display the first volume.
+            trailing = math.prod(shape[3:])
+            outer, inner, stride = (x, z, 1) if fortran else (z, x, trailing)
+            row_bytes = inner * stride * dtype.itemsize
+            if row_bytes > 32 * 1024**2:
+                raise ValueError('NPZ preview row exceeds memory budget')
+            step = max(1, 1024**2 // row_bytes)
+            for i in range(outer):
+                for start in range(0, y, step):
+                    stop = min(y, start + step)
+                    payload = stream.read(row_bytes * (stop - start))
+                    block = np.frombuffer(payload, dtype).reshape(stop - start, inner, stride)[:, :, 0]
+                    if fortran:
+                        axial[start:stop, i] = block[:, z // 2]
+                        if i == x // 2:
+                            sagittal[:, start:stop] = block.T
+                        if start <= y // 2 < stop:
+                            coronal[:, i] = block[y // 2 - start]
+                    else:
+                        sagittal[i, start:stop] = block[:, x // 2]
+                        if i == z // 2:
+                            axial[start:stop] = block
+                        if start <= y // 2 < stop:
+                            coronal[i] = block[y // 2 - start]
+            return shape[:3], axial, sagittal, coronal
 
 
 def _generate_3d_triplane_preview(
@@ -1325,44 +1372,11 @@ def _generate_3d_triplane_preview(
         # NIfTI 正常路径只读取三张中心切片；不再为三视图实例化完整首卷/体积。
         if preview_file.endswith(('.nii', '.nii.gz')):
             img = nib.load(preview_file)
-            try:
-                img_canonical, slice_axial, slice_sagittal, slice_coronal = \
-                    _canonical_triplane_slices(img)
-                volume_shape = img_canonical.shape[:3]
-            except Exception:
-                # 特殊损坏文件的兼容兜底；正常数据不会承担这次整卷分配。
-                try:
-                    img_canonical = nib.as_closest_canonical(img)
-                except Exception:
-                    img_canonical = img
-                volume = np.asarray(img_canonical.get_fdata()).astype(np.float32)
-                while volume.ndim > 3:
-                    volume = volume[..., 0]
-                volume_shape = volume.shape
-                mid_x, mid_y, mid_z = (size // 2 for size in volume_shape)
-                slice_axial = np.transpose(volume[:, :, mid_z], (1, 0))[::-1, ::-1]
-                slice_sagittal = np.transpose(volume[mid_x, :, :], (1, 0))[::-1, ::-1]
-                slice_coronal = np.transpose(volume[:, mid_y, :], (1, 0))[::-1, ::-1]
+            img_canonical, slice_axial, slice_sagittal, slice_coronal = _canonical_triplane_slices(img)
+            volume_shape = img_canonical.shape[:3]
 
         elif preview_file.endswith('.npz'):
-            with np.load(preview_file) as npz:
-                if 'data' in npz.files:
-                    volume = npz['data'].astype(np.float32)
-                elif npz.files:
-                    volume = npz[npz.files[0]].astype(np.float32)
-                else:
-                    return None
-
-            # npz data is saved as (Z, Y, X)
-            volume_shape = volume.shape
-            mid_z = volume_shape[0] // 2
-            mid_y = volume_shape[1] // 2
-            mid_x = volume_shape[2] // 2
-
-            # 提取三个正交切片的中间层面
-            slice_axial = volume[mid_z, :, :]
-            slice_sagittal = volume[:, :, mid_x]
-            slice_coronal = volume[:, mid_y, :]
+            volume_shape, slice_axial, slice_sagittal, slice_coronal = _npz_triplane_slices(preview_file)
         else:
             return None
 

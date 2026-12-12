@@ -19,6 +19,7 @@ from typing import Dict, List, Any, Optional, Tuple
 import numpy as np
 import nibabel as nib
 from src.core.fix_nifti import fix_nifti_file
+from src.core.volume_io import seekable_nifti
 
 logger = logging.getLogger('DICOMApp')
 
@@ -813,9 +814,14 @@ def _nifti_data_and_rescale(img):
         intercept = 0.0
 
     shape = tuple(img.shape)
-    sample = _sample_streamed_chunks(
-        lambda: _nifti_chunks(raw, shape), int(np.prod(shape)), raw.dtype
-    )
+    total = int(np.prod(shape))
+    mapped = getattr(dataobj, 'raw', None)
+    if isinstance(mapped, np.memmap) and np.issubdtype(raw.dtype, np.integer):
+        # Integer pixels are all finite. flat preserves the original C-order
+        # stride on a Fortran-order mapping without copying an entire volume.
+        sample = mapped.flat[::max(1, total // 200000)]
+    else:
+        sample = _sample_streamed_chunks(lambda: _nifti_chunks(raw, shape), total, raw.dtype)
     data = _StreamedQualityData(
         shape, sample,
         lambda key: np.asanyarray(raw[key]),
@@ -942,12 +948,15 @@ def assess_converted_file_quality(
         rescale = None
         if filepath.endswith('.npz'):
             data = _npz_quality_data(filepath)
+            result = assess_image_quality_from_array(data, modality, rescale=rescale)
             # NPZ 文件不受 dcm2niix bug 影响
             orientation_error = False
 
         elif filepath.endswith(('.nii', '.nii.gz')):
             img = nib.load(filepath)
-            data, rescale = _nifti_data_and_rescale(img)
+            with seekable_nifti(img) as source:
+                data, rescale = _nifti_data_and_rescale(source)
+                result = assess_image_quality_from_array(data, modality, rescale=rescale)
 
             # 检测NIfTI方向错误（dcm2niix bug）
             orientation_error = False
@@ -960,8 +969,6 @@ def assess_converted_file_quality(
                 metrics={'filepath': filepath, 'extension': os.path.splitext(filepath)[1]}
             )
 
-        result = assess_image_quality_from_array(data, modality, rescale=rescale)
-        
         # 检查assess_image_quality_from_array是否检测到灰度反转
         grayscale_inverted = QualityReasons.GRAYSCALE_INVERTED in result.reasons
         
@@ -983,9 +990,7 @@ def assess_converted_file_quality(
             
             if fix_orientation or fix_grayscale:
                 try:
-                    # P1 优化：传入已加载的 img，避免 fix_nifti_file 内部重新 nib.load()。
-                    # 虽然仍有 get_fdata().copy()，但 nibabel 会复用缓存的解压数据，
-                    # 避免了重复的 gzip 解压（.nii.gz 的最昂贵操作）。
+                    # Reuse the original image after the sampling scratch file closes.
                     fix_result = fix_nifti_file(
                         filepath,
                         fix_orientation=fix_orientation,

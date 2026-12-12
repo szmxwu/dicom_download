@@ -255,4 +255,5 @@ docs/*
 !test/test_direct_enrollment.py
 !test/test_batch_pipeline.py
 !docs/H217_DIRECT_RESEARCH_DOWNLOAD_PLAN_20261128.md
+!docs/H193_MEMORY_DIAGNOSIS_20261212.md
 !test/test_manual136.py

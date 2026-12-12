@@ -401,3 +401,113 @@ def test_impossible_single_estimate_fails_before_wait(reset_memory_gate, monkeyp
     with pytest.raises(MemoryError, match='exceeds service limit'):
         with memory.heavy_processing_slot(estimated_gb=3.0):
             pytest.fail('impossible memory reservation was admitted')
+
+
+@pytest.mark.parametrize('kernel', [True, False])
+def test_cached_file_pages_do_not_starve_idle_worker(tmp_path, kernel):
+    gib = 1024**3
+    (tmp_path / 'memory.max').write_text(str(12 * gib))
+    (tmp_path / 'memory.high').write_text(str(10 * gib))
+    (tmp_path / 'memory.current').write_text(str(9 * gib))
+    pressure = tmp_path / 'memory.pressure'
+    pressure.write_text('full avg10=0.00 avg60=0.0 total=10')
+    stats = dict(anon=gib // 2, file=8*gib, inactive_file=7*gib,
+                 file_dirty=gib, file_writeback=gib, file_mapped=gib, shmem=gib)
+    if kernel:
+        stats['kernel'] = gib // 2
+    def headroom():
+        (tmp_path / 'memory.stat').write_text('\n'.join(f'{k} {v}' for k, v in stats.items()))
+        return memory._cgroup_headroom_gb(tmp_path, '/')
+    assert headroom() == 4
+    pressure.write_text('full avg10=90.0')
+    assert headroom() == 1
+    pressure.write_text('full avg10=0.00')
+    stats['anon'] = 9*gib
+    assert headroom() == 1
+    stats.pop('file_dirty')
+    assert headroom() == 1
+
+
+def test_dicom_estimate_uses_real_headers_and_frame_counts(tmp_path):
+    import pydicom
+    for i, frames in enumerate((128, 896)):
+        ds = pydicom.Dataset()
+        ds.file_meta = pydicom.dataset.FileMetaDataset()
+        ds.file_meta.TransferSyntaxUID = pydicom.uid.ExplicitVRLittleEndian
+        ds.Rows = ds.Columns = 512
+        ds.NumberOfFrames = frames
+        ds.BitsAllocated = 16
+        ds.SamplesPerPixel = 1
+        ds.save_as(tmp_path / f'{i}.dcm')
+    assert memory.estimate_series_memory_gb(tmp_path) == 3.5
+    assert memory.estimate_series_memory_gb(tmp_path, 4) == 1.5
+    (tmp_path / 'bad.dcm').write_bytes(b'bad')
+    assert memory.estimate_series_memory_gb(tmp_path) >= 3.5
+
+
+def test_persistent_idle_pressure_stops_workflow_without_leaking_slot(reset_memory_gate, monkeypatch):
+    monkeypatch.setattr(memory, '_MAX_IDLE_PRESSURE_SEC', 0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 0.1)
+    with pytest.raises(MemoryError, match='sustained pressure'):
+        with memory.heavy_processing_slot():
+            pytest.fail('unsafe admission')
+    assert memory._heavy_active == memory._heavy_reserved_gb == 0
+    assert memory._heavy_slots.acquire(blocking=False)
+    assert memory._heavy_slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize('fortran', [True, False])
+@pytest.mark.parametrize('shape', [(15, 17, 19), (6, 7, 8, 2), (1, 7, 8)])
+def test_npz_triplane_reads_only_planes(tmp_path, monkeypatch, shape, fortran):
+    path = tmp_path / 'planes.npz'
+    volume = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    np.savez_compressed(path, data=np.asfortranarray(volume) if fortran else volume)
+    monkeypatch.setattr(np, 'load', lambda *a, **kw: pytest.fail('full volume read'))
+    actual, axial, sagittal, coronal = preview._npz_triplane_slices(path)
+    assert actual == shape[:3]
+    if volume.ndim > 3:
+        volume = volume[..., 0]
+    np.testing.assert_array_equal(axial, volume[shape[0]//2])
+    np.testing.assert_array_equal(sagittal, volume[:, :, shape[2]//2])
+    np.testing.assert_array_equal(coronal, volume[:, shape[1]//2])
+
+
+def test_large_compressed_volume_scratch_preserves_scaling_and_qc(tmp_path):
+    from src.core import convert
+    data = np.arange(256 * 256 * 64, dtype=np.int16).reshape(256, 256, 64)
+    path = tmp_path / 'large.nii.gz'
+    img = nib.Nifti1Image(data, np.diag([-1., 1., 1., 1.]))
+    img.header.set_slope_inter(0.5, -17)
+    nib.save(img, path)
+    img = nib.load(path)
+    with qc.seekable_nifti(img) as source:
+        assert source is not img
+        samples, scale = qc._nifti_data_and_rescale(source)
+        assert scale == (0.5, -17)
+        np.testing.assert_array_equal(samples.ravel(), data.ravel()[::data.size//200000])
+        np.testing.assert_array_equal(samples[:, :, 32], data[:, :, 32])
+    assert source.dataobj.file_like.closed
+    convert.normalize_and_save_npz(path, tmp_path / 'out.npz')
+    with np.load(tmp_path / 'out.npz') as archive:
+        np.testing.assert_array_equal(archive['data'], (data[:, ::-1, ::-1].T * 0.5 - 17))
+
+
+def test_pipeline_budget_failure_never_returns_partial_success(tmp_path, monkeypatch):
+    from src.client import unified
+    monkeypatch.setenv('MAX_PENDING_SERIES', '1')
+    monkeypatch.setenv('NUM_CONVERTERS', '1')
+    monkeypatch.setattr(unified, 'QueueWatchdog', lambda *a, **kw: SimpleNamespace(
+        start=lambda: None, stop=lambda: None, update_activity=lambda: None))
+    def download(*args, on_series_downloaded, **kwargs):
+        for i in range(8):
+            on_series_downloaded(str(tmp_path / str(i)), {})
+        return str(tmp_path)
+    def convert(path, name, *args, **kwargs):
+        if name == '0':
+            return {'path': path}
+        raise MemoryError('insufficient budget')
+    client = SimpleNamespace(download_study=download, _process_single_series=convert)
+    result = unified.DICOMDownloadClient.process_complete_workflow(
+        client, 'synthetic', str(tmp_path), auto_metadata=False)
+    assert not result['success'] and 'budget' in result['error']
+    assert client.memory_cancel_check is None

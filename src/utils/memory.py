@@ -40,6 +40,7 @@ _BYTES_PER_VOXEL = _nonnegative_float_env('MEMORY_BYTES_PER_VOXEL', 12.0)
 _PRESSURE_RETRY_SEC = 1.0
 _PRESSURE_LOG_INTERVAL_SEC = 60.0
 _CGROUP_RESERVE_GIB = 2.0
+_MAX_IDLE_PRESSURE_SEC = 300
 _CGROUP_ROOT = Path('/sys/fs/cgroup')
 _GIB = 1024 ** 3
 
@@ -100,6 +101,28 @@ def _cgroup_directories(root, group):
     return folders
 
 
+def _clean_file_credit(folder, usage):
+    """Discount only cold, clean file pages under low reclaim pressure."""
+    try:
+        stats = {key: int(value) for key, value in (
+            line.split() for line in (folder / 'memory.stat').read_text().splitlines()
+        )}
+        pressure = (folder / 'memory.pressure').read_text().splitlines()
+        full = next(line for line in pressure if line.startswith('full '))
+        avg10 = float(dict(pair.split('=') for pair in full.split()[1:])['avg10'])
+        if not 0 <= avg10 < 1:
+            return 0
+        # Overlapping counters are intentionally subtracted conservatively.
+        protected = sum(stats[key] for key in (
+            'shmem', 'file_dirty', 'file_writeback', 'file_mapped'))
+        # Linux 5.15 (A800) lacks the aggregate kernel counter. The file and
+        # inactive_file bounds still exclude all non-file charges.
+        cold = min(stats['file'], stats['inactive_file'], usage - stats['anon'] - stats.get('kernel', 0))
+        return max(0, cold - protected)
+    except (OSError, ValueError, KeyError, StopIteration):
+        return 0
+
+
 def _cgroup_headroom_gb(root, group):
     remaining = []
     for folder in _cgroup_directories(root, group):
@@ -107,13 +130,18 @@ def _cgroup_headroom_gb(root, group):
             usage = int((folder / 'memory.current').read_text(encoding='ascii'))
         except (OSError, ValueError):
             continue
+        limits = []
         for name in ('memory.high', 'memory.max'):
             try:
                 limit = (folder / name).read_text(encoding='ascii').strip()
                 if limit != 'max':
-                    remaining.append(int(limit) - usage)
+                    limits.append(int(limit))
             except (OSError, ValueError):
                 continue
+        if limits:
+            # Keep the full 2 GiB safety reserve against the working set,
+            # including anonymous, mapped, dirty and kernel allocations.
+            remaining.append(min(limits) - usage + _clean_file_credit(folder, usage))
     return max(0, min(remaining)) / _GIB if remaining else None
 
 
@@ -148,8 +176,8 @@ def estimate_volume_memory_gb(shape, dtype='float32', bytes_per_voxel=None):
         return _DEFAULT_ESTIMATE_GB
 
 
-def estimate_dicom_series_memory_gb(series_path):
-    """Estimate conversion peak using only the first DICOM header and file count."""
+def estimate_dicom_series_memory_gb(series_path, bytes_per_voxel=None):
+    """Sum header sizes without retaining datasets or reading pixel data."""
     try:
         files = [
             os.path.join(series_path, name) for name in os.listdir(series_path)
@@ -159,11 +187,26 @@ def estimate_dicom_series_memory_gb(series_path):
         if not files:
             return _DEFAULT_ESTIMATE_GB
         import pydicom
-        header = pydicom.dcmread(sorted(files)[0], force=True, stop_before_pixels=True)
-        rows, columns = int(header.Rows), int(header.Columns)
-        frames = int(getattr(header, 'NumberOfFrames', 1) or 1)
-        return estimate_volume_memory_gb((rows, columns, frames * len(files)), header.pixel_dtype)
-    except Exception:
+        tags = ['Rows', 'Columns', 'NumberOfFrames', 'BitsAllocated', 'SamplesPerPixel']
+        total = 0
+        incomplete = False
+        for path in files:
+            try:
+                header = pydicom.dcmread(path, force=True, stop_before_pixels=True, specific_tags=tags)
+                rows, cols = int(header.Rows), int(header.Columns)
+                frames = int(getattr(header, 'NumberOfFrames', 1) or 1)
+                channels = int(getattr(header, 'SamplesPerPixel', 1) or 1)
+                width = (int(header.BitsAllocated) + 7) // 8
+                if min(rows, cols, frames, channels, width) <= 0:
+                    raise ValueError('Invalid DICOM dimensions')
+                total += rows * cols * frames * channels * max(
+                    bytes_per_voxel or _BYTES_PER_VOXEL, width * 2)
+            except Exception:
+                incomplete = True
+        if incomplete:
+            logger.warning('[MEMORY] Incomplete DICOM sizing, reserving fallback in addition to known pixels')
+        return total / _GIB + (_DEFAULT_ESTIMATE_GB if incomplete else 0.5)
+    except (ImportError, OSError):
         return _DEFAULT_ESTIMATE_GB
 
 
@@ -205,20 +248,7 @@ def estimate_series_memory_gb(series_path, bytes_per_voxel=None):
             return estimate_converted_file_memory_gb(converted[0], bytes_per_voxel)
     except OSError:
         return _DEFAULT_ESTIMATE_GB
-    estimate = estimate_dicom_series_memory_gb(series_path)
-    if bytes_per_voxel is None:
-        return estimate
-    try:
-        files = [os.path.join(series_path, name) for name in os.listdir(series_path)]
-        import pydicom
-        header = pydicom.dcmread(sorted(files)[0], force=True, stop_before_pixels=True)
-        frames = int(getattr(header, 'NumberOfFrames', 1) or 1)
-        return estimate_volume_memory_gb(
-            (int(header.Rows), int(header.Columns), frames * len(files)),
-            header.pixel_dtype, bytes_per_voxel
-        )
-    except Exception:
-        return estimate
+    return estimate_dicom_series_memory_gb(series_path, bytes_per_voxel)
 
 
 def estimate_workflow_memory_gb(root_path, bytes_per_voxel=None):
@@ -257,8 +287,8 @@ def _check_cancelled(cancel_check):
 def heavy_processing_slot(estimated_gb=None, cancel_check=None):
     """Acquire a worker slot and reserve its estimated peak memory.
 
-    Memory pressure causes a cancellable wait, not a per-series timeout failure.
-    The caller's task watchdog remains the final bound for an unrecoverable wait.
+    Active work can release reservations. If even the first worker cannot
+    start for a sustained interval, abort the workflow instead of dropping series.
     """
     global _heavy_active, _heavy_reserved_gb
     estimate = max(0.0, estimated_gb if estimated_gb is not None else _DEFAULT_ESTIMATE_GB)
@@ -270,10 +300,12 @@ def heavy_processing_slot(estimated_gb=None, cancel_check=None):
         )
 
     available_gb = None
+    idle_since = None
     while True:
         _check_cancelled(cancel_check)
         acquired = _heavy_slots.acquire(timeout=_PRESSURE_RETRY_SEC)
         if not acquired:
+            idle_since = None
             continue
         try:
             _check_cancelled(cancel_check)
@@ -302,10 +334,16 @@ def heavy_processing_slot(estimated_gb=None, cancel_check=None):
         if not should_wait:
             break
         _heavy_slots.release()
+        if reserved_before:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = time.monotonic()
+        elif time.monotonic() - idle_since >= _MAX_IDLE_PRESSURE_SEC:
+            raise MemoryError('No safe memory budget for the workflow after sustained pressure')
         if log_pressure:
             logger.warning(
                 '[MEMORY] Deferring heavy work: estimated=%.2f GiB, reserved=%.2f GiB, '
-                'service_headroom=%s, host_available=%s',
+                'service_working_set_headroom=%s, host_available=%s',
                 estimate, reserved_before,
                 f'{group_gb:.2f} GiB' if group_gb is not None else 'unknown',
                 f'{available_gb:.2f} GiB' if available_gb is not None else 'unknown'

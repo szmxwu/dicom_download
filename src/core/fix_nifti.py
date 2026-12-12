@@ -18,6 +18,7 @@ from typing import Optional, Dict, Any
 
 import numpy as np
 import nibabel as nib
+from src.core.volume_io import seekable_nifti
 
 logger = logging.getLogger('DICOMApp')
 
@@ -126,6 +127,11 @@ def _nifti_scaled_range(img):
 
 def _write_streamed_nifti(img, output_path, fix_orientation=False, fix_photometric=False):
     """Write float32 NIfTI through a disk memmap and streaming gzip."""
+    with seekable_nifti(img) as source:
+        _write_mapped_nifti(source, output_path, fix_orientation, fix_photometric)
+
+
+def _write_mapped_nifti(img, output_path, fix_orientation, fix_photometric):
     temp_dir = os.path.dirname(os.path.abspath(output_path))
     raw_fd, raw_path = tempfile.mkstemp(suffix='.float32', dir=temp_dir)
     os.close(raw_fd)

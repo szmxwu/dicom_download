@@ -1,3 +1,7 @@
+## D48 按 cgroup 工作集准入并等待队列完成（2026-12-12）
+
+12 月 11 日 193 的 954 条采样显示文件内存占比中位数 92%，D47 首发门控回放全部等待。12 月 12 日 A800 同类任务在定向释放旧 ZIP 缓存后恢复。重处理准入只在低回收压力且统计完整时计入非活跃干净文件页，保留 2 GiB 安全余量。按实际 DICOM 头预估，空闲且持续无预算时停止工作流，禁止在转换线程未退出时交付。保留 C-MOVE 互斥与原资源限制。大压缩源的跨轴读取使用临时映射，NPZ 三视图单遍取片。见[三端实证与剩余边界](H193_MEMORY_DIAGNOSIS_20261212.md)。
+
 ## D47 · 可取消的按体素加权背压与分块处理（2026-12-12）
 
 固定 120 秒内存等待会把暂时压力放大成整批转换失败，单纯扩大 cgroup 或限制 worker 数又不能区分大小体积。决定保留现有工作流，在 heavy 闸门上同时限制 worker 数和已预留 GiB；按 DICOM/NIfTI/NPZ header 估算峰值，等待期间响应 Web 任务取消，不再逐序列超时判失败。等待循环必须显式 `time.sleep()` 让出 eventlet hub：空闲 worker 会使 acquire 立即返回，生产烟雾测试曾复现 busy-spin 饿死取消回调。QC 保持“先过滤非有限值、后等距抽样”语义并按块读取；NPZ 按 canonical Z 轴流式写 float32；NIfTI 修复使用磁盘 memmap 和分块 gzip；三视图继续懒重定向。首发三端并发保持 1，是否恢复 2 由 soak 另审。设计见[内存背压与分块处理](superpowers/specs/2026-12-12-memory-backpressure-streaming-design.md)。本地全量 827 passed / 4 skipped；512³ 合成峰值 QC 172.7 MiB、NPZ 138.1 MiB、NIfTI 修复 682.0 MiB。193 与 A800 的生产 eventlet 烟雾测试均通过，真实 2 序列 DR 分别用时 12.40 秒、14.64 秒，ZIP 回传 HTTP 200，未再出现内存预算或整批转换错误。

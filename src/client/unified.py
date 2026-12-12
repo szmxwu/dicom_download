@@ -13,7 +13,7 @@ import time
 import shutil
 import threading
 import zipfile
-from queue import Queue, Empty
+from queue import Queue, Empty, Full
 import pandas as pd
 import pydicom
 import re
@@ -264,11 +264,8 @@ class QueueWatchdog:
                     f"Queue watchdog: No activity for {self.timeout}s, "
                     f"potential deadlock detected (alert {self._alert_count}/{self._max_alerts})"
                 )
-                # 放入哨兵值来唤醒可能阻塞的 worker
-                try:
-                    self.queue.put(None, timeout=1.0)
-                except:
-                    pass
+                # A slow consumer is not an end-of-stream signal. Only the
+                # producer can decide that there are no more series.
                 # 重置活动时间，避免同一死锁状态被无限重复报告
                 self.last_activity = time.time()
 
@@ -1018,7 +1015,12 @@ class DICOMDownloadClient:
         else:
             logger.info(f"🔒 Acquiring C-MOVE lock for {accession_number}...")
 
-        DICOMDownloadClient._cmove_lock.acquire()
+        cancel = getattr(self, 'memory_cancel_check', None)
+        while not DICOMDownloadClient._cmove_lock.acquire(timeout=1):
+            if cancel and cancel():
+                with DICOMDownloadClient._cmove_waiter_lock:
+                    DICOMDownloadClient._cmove_waiter_count -= 1
+                return None
         wait_sec = time.time() - wait_start
         with DICOMDownloadClient._cmove_waiter_lock:
             DICOMDownloadClient._cmove_waiter_count -= 1
@@ -1050,6 +1052,8 @@ class DICOMDownloadClient:
             with AssociationManager(self.ae, self.pacs_config) as assoc:
                 # 下载每个Series（P0: 失败隔离）
                 for i, series in enumerate(series_metadata):
+                    if cancel and cancel():
+                        return None
                     series_num = series.get('SeriesNumber', f'Series{i+1}')
                     series_desc = series.get('SeriesDescription', 'Unknown')
                     series_uid = series.get('SeriesInstanceUID')
@@ -1156,6 +1160,8 @@ class DICOMDownloadClient:
                         if callable(on_series_downloaded):
                             try:
                                 on_series_downloaded(series_dir, series)
+                            except InterruptedError:
+                                return None
                             except Exception as e:
                                 logger.warning(f"⚠️  Series callback failed: {e}")
 
@@ -1191,6 +1197,8 @@ class DICOMDownloadClient:
                     retry_assoc = retry_assoc_mgr.assoc
                     try:
                         for series_uid, series_info in retryable:
+                            if cancel and cancel():
+                                return None
                             try:
                                 series_num = series_info.get('SeriesNumber', 'Unknown')
                                 series_desc = series_info.get('SeriesDescription', 'Unknown')
@@ -1256,6 +1264,8 @@ class DICOMDownloadClient:
 
                                 time.sleep(0.5)
 
+                            except InterruptedError:
+                                return None
                             except Exception as e:
                                 logger.error(f"❌ Series {series_info.get('SeriesNumber')} retry failed: {e}")
                     finally:
@@ -1686,7 +1696,7 @@ class DICOMDownloadClient:
     def organize_dicom_files(self, extract_dir, organized_dir=None, output_format='nifti', min_series_files=None):
         """按Series整理并转换；串行路径与并行worker共用全局重处理背压。"""
         with heavy_processing_slot(
-            estimated_gb=estimate_workflow_memory_gb(extract_dir),
+            estimated_gb=run_cpu_bound(estimate_workflow_memory_gb, extract_dir),
             cancel_check=getattr(self, 'memory_cancel_check', None),
         ):
             return organize_dicom_files_impl(
@@ -1697,7 +1707,7 @@ class DICOMDownloadClient:
     def _process_single_series(self, series_path, series_folder, output_format='nifti', min_series_files=None):
         """处理单个Series目录；转换和预览共享跨任务重内存槽位。"""
         with heavy_processing_slot(
-            estimated_gb=estimate_series_memory_gb(series_path),
+            estimated_gb=run_cpu_bound(estimate_series_memory_gb, series_path),
             cancel_check=getattr(self, 'memory_cancel_check', None),
         ):
             return process_single_series_impl(
@@ -2036,7 +2046,7 @@ class DICOMDownloadClient:
     def extract_dicom_metadata(self, organized_dir, output_excel=None):
         # 元数据阶段包含转换后 QC；与转换/预览共用跨任务重内存槽位。
         with heavy_processing_slot(
-            estimated_gb=estimate_workflow_memory_gb(organized_dir, bytes_per_voxel=4.0),
+            estimated_gb=run_cpu_bound(estimate_workflow_memory_gb, organized_dir, bytes_per_voxel=4.0),
             cancel_check=getattr(self, 'memory_cancel_check', None),
         ):
             return extract_dicom_metadata_impl(
@@ -2302,14 +2312,26 @@ class DICOMDownloadClient:
         series_info = {}
         series_lock = threading.Lock()
         download_done = threading.Event()
+        stopped = threading.Event()
+        cancel = getattr(self, 'memory_cancel_check', None)
+        pipeline_errors = []
+
+        def _stopping():
+            return stopped.is_set() or bool(cancel and cancel())
 
         # P2: 队列看门狗，防止死锁
         watchdog = QueueWatchdog(series_queue, timeout=300.0)
 
         def _on_series_downloaded(series_dir, series_meta):
             series_folder = os.path.basename(series_dir)
-            series_queue.put((series_dir, series_folder))
-            watchdog.update_activity()  # P2: 更新看门狗活动
+            while not _stopping():
+                try:
+                    series_queue.put((series_dir, series_folder), timeout=0.5)
+                    watchdog.update_activity()
+                    return
+                except Full:
+                    continue
+            raise InterruptedError('Series pipeline stopped')
 
         def _download_worker():
             try:
@@ -2341,20 +2363,13 @@ class DICOMDownloadClient:
 
         def _organize_worker(fmt):
             watchdog.update_activity()  # P2: 更新看门狗活动
-            while True:
+            while not _stopping():
                 try:
-                    # P2: 使用超时获取，避免永久阻塞
-                    item = series_queue.get(timeout=60.0)
+                    item = series_queue.get(timeout=0.25)
                 except Empty:
-                    logger.warning("⏱️  Organize worker: queue empty timeout, checking status...")
-                    if download_done.is_set():
-                        logger.info("   Download done, worker exiting")
+                    if download_done.is_set() and series_queue.empty():
                         break
                     continue
-
-                if item is None:
-                    series_queue.task_done()
-                    break
                 series_dir, series_folder = item
 
                 # 直接处理单个 series。
@@ -2369,6 +2384,11 @@ class DICOMDownloadClient:
                         series_dir, series_folder, fmt,
                         min_series_files=min_series_files
                     )
+                except (MemoryError, InterruptedError) as e:
+                    pipeline_errors.append(str(e) or type(e).__name__)
+                    stopped.set()
+                    series_queue.task_done()
+                    return
                 except Exception as e:
                     err = e
 
@@ -2391,6 +2411,9 @@ class DICOMDownloadClient:
             # P2: 启动看门狗
             watchdog.start()
             try:
+                # Each workflow owns its task client. Propagate local failures
+                # to both C-MOVE and other workers waiting at the memory gate.
+                self.memory_cancel_check = _stopping
                 download_thread = threading.Thread(target=_download_worker, daemon=True)
                 # spawn multiple organizers
                 organizer_threads = []
@@ -2403,20 +2426,17 @@ class DICOMDownloadClient:
 
                 # 等待下载完成
                 download_thread.join()
-                # 通知整理线程退出（放入与 worker 数相同的哨兵）
-                for _ in range(len(organizer_threads)):
-                    series_queue.put(None)
-                # P0: 不再调用 series_queue.join()（Python Queue.join 无 timeout 参数，会永久等待）
-                # 直接等待 worker 线程完成，带超时
+                # download_done and an empty queue jointly mark end of input.
+                # Never publish a partial snapshot while a worker is still writing.
                 for t in organizer_threads:
-                    _safe_thread_join(t, timeout=600)
-                    if t.is_alive():
-                        logger.warning(
-                            "Organize worker did not exit within 600s timeout. "
-                            "It may be stuck in a subprocess or I/O operation."
-                        )
+                    t.join()
+                if _stopping() or series_queue.unfinished_tasks:
+                    reason = pipeline_errors[0] if pipeline_errors else 'Series pipeline cancelled or incomplete'
+                    logger.error('Workflow stopped before delivery: %s', reason)
+                    return {'success': False, 'error': reason}
             finally:
                 # P2: 停止看门狗（确保异常时也能停止，避免线程泄漏）
+                self.memory_cancel_check = cancel
                 watchdog.stop()
 
             download_dir = download_dir_holder['path']
