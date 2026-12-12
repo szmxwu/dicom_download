@@ -11,6 +11,7 @@
 import json
 import logging
 import os
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Any, Optional, Tuple
@@ -482,14 +483,18 @@ def assess_image_quality_from_array(
                 metrics=metrics
             )
 
-        # 保留原数组供中间层分割掩码检测。延续旧规则：先过滤非有限值，
-        # 再等距抽样；整数类型天然全部有限，可跳过整卷布尔掩码和索引副本。
-        pixel_data = np.asarray(pixel_data)
-        flat = pixel_data.ravel()
-        if np.issubdtype(flat.dtype, np.inexact):
-            flat = flat[np.isfinite(flat)]
-        if flat.size > 200000:
-            flat = flat[:: max(1, flat.size // 200000)]
+        # 保留原数组/懒读取包装供分割掩码检测。流式 NIfTI/NPZ 已按
+        # 旧规则生成相同样本：先过滤非有限值，再等距抽样；普通数组沿用原路径。
+        streamed_sample = getattr(pixel_data, 'qc_flat_sample', None)
+        if streamed_sample is None:
+            pixel_data = np.asarray(pixel_data)
+            flat = pixel_data.ravel()
+            if np.issubdtype(flat.dtype, np.inexact):
+                flat = flat[np.isfinite(flat)]
+            if flat.size > 200000:
+                flat = flat[:: max(1, flat.size // 200000)]
+        else:
+            flat = streamed_sample
 
         # NIfTI 的 slope/intercept 只在样本上计算，避免非单位缩放生成
         # float64 整卷。直接输入的 DICOM/NPZ 已完成各自缩放，无需此步骤。
@@ -703,16 +708,95 @@ def detect_nifti_orientation_error(
     return False
 
 
+def _sample_streamed_chunks(chunk_factory, total, dtype):
+    """Reproduce the legacy finite-filter + flat-stride sample with bounded memory."""
+    dtype = np.dtype(dtype)
+    inexact = np.issubdtype(dtype, np.inexact)
+    finite_total = total
+    if inexact:
+        finite_total = sum(
+            int(np.isfinite(np.asarray(chunk)).sum()) for chunk in chunk_factory()
+        )
+    if finite_total <= 0:
+        return np.empty(0, dtype=dtype)
+
+    step = max(1, finite_total // 200000)
+    samples = []
+    seen = 0
+    for chunk in chunk_factory():
+        flat = np.asarray(chunk).ravel()
+        if inexact:
+            flat = flat[np.isfinite(flat)]
+        first = ((seen + step - 1) // step) * step
+        indices = np.arange(first, seen + flat.size, step, dtype=np.int64) - seen
+        if indices.size:
+            samples.append(flat[indices])
+        seen += flat.size
+    if not samples:
+        return np.empty(0, dtype=dtype)
+    return samples[0] if len(samples) == 1 else np.concatenate(samples)
+
+
+class _StreamedQualityData:
+    """Expose the legacy ravel/middle-slice interface without a full 3D array."""
+
+    def __init__(self, shape, sample, slice_reader, full_reader):
+        self.shape = tuple(shape)
+        self.ndim = len(self.shape)
+        self.qc_flat_sample = sample
+        self._slice_reader = slice_reader
+        self._full_reader = full_reader
+
+    def ravel(self):
+        return self.qc_flat_sample
+
+    def __getitem__(self, key):
+        return self._slice_reader(key)
+
+    def __array__(self, dtype=None):
+        if self.ndim > 2:
+            raise ValueError('Full 3D materialization is forbidden in streamed QC')
+        data = self._full_reader()
+        return np.asarray(data, dtype=dtype) if dtype is not None else np.asarray(data)
+
+
+class _NiftiUnscaledSlices:
+    """ArrayProxy adapter that applies its file slicer without volume scaling."""
+
+    def __init__(self, proxy):
+        self._proxy = proxy
+        self.dtype = np.dtype(proxy._dtype)
+
+    def __getitem__(self, key):
+        return self._proxy._get_unscaled(slicer=key)
+
+    def __array__(self, dtype=None):
+        data = self._proxy._get_unscaled(slicer=())
+        return np.asarray(data, dtype=dtype) if dtype is not None else data
+
+
+def _nifti_raw_dataobj(img):
+    proxy = img.dataobj
+    if callable(getattr(proxy, 'get_unscaled', None)):
+        return _NiftiUnscaledSlices(proxy)
+    return proxy
+
+
+def _nifti_chunks(raw, shape, chunk_values=1_000_000):
+    per_plane = max(1, int(np.prod(shape[1:])))
+    plane_step = max(1, chunk_values // per_plane)
+    for start in range(0, shape[0], plane_step):
+        yield np.asanyarray(raw[start:start + plane_step])
+
+
 def _nifti_data_and_rescale(img):
-    """读取未缩放数据，并把 NIfTI 缩放延迟到 QC 样本/中间层。"""
+    """Stream unscaled NIfTI samples; rescale only samples and the middle slice."""
     dataobj = img.dataobj
-    get_unscaled = getattr(dataobj, 'get_unscaled', None)
-    if callable(get_unscaled):
-        data = np.asanyarray(get_unscaled())
+    raw = _nifti_raw_dataobj(img)
+    if callable(getattr(dataobj, 'get_unscaled', None)):
         slope = getattr(dataobj, 'slope', 1.0)
         intercept = getattr(dataobj, 'inter', 0.0)
     else:
-        data = np.asanyarray(dataobj)
         slope, intercept = img.header.get_slope_inter()
 
     try:
@@ -727,8 +811,92 @@ def _nifti_data_and_rescale(img):
         slope = 1.0
     if not np.isfinite(intercept):
         intercept = 0.0
+
+    shape = tuple(img.shape)
+    sample = _sample_streamed_chunks(
+        lambda: _nifti_chunks(raw, shape), int(np.prod(shape)), raw.dtype
+    )
+    data = _StreamedQualityData(
+        shape, sample,
+        lambda key: np.asanyarray(raw[key]),
+        lambda: np.asanyarray(raw),
+    )
     rescale = None if slope == 1.0 and intercept == 0.0 else (slope, intercept)
     return data, rescale
+
+
+def _read_npz_header(filepath):
+    with zipfile.ZipFile(filepath) as archive:
+        names = archive.namelist()
+        if not names:
+            raise ValueError('NPZ contains no arrays')
+        name = 'data.npy' if 'data.npy' in names else names[0]
+        with archive.open(name) as array_file:
+            version = np.lib.format.read_magic(array_file)
+            if version == (1, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_1_0(array_file)
+            elif version == (2, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_2_0(array_file)
+            else:
+                raise ValueError(f'Unsupported NPY version: {version}')
+    return name, tuple(shape), bool(fortran), np.dtype(dtype)
+
+
+def _npz_chunks(filepath, name, chunk_values=1_000_000):
+    with zipfile.ZipFile(filepath) as archive:
+        with archive.open(name) as array_file:
+            version = np.lib.format.read_magic(array_file)
+            if version == (1, 0):
+                _, _, dtype = np.lib.format.read_array_header_1_0(array_file)
+            else:
+                _, _, dtype = np.lib.format.read_array_header_2_0(array_file)
+            while True:
+                payload = array_file.read(chunk_values * dtype.itemsize)
+                if not payload:
+                    break
+                yield np.frombuffer(payload, dtype=dtype)
+
+
+def _load_npz_array(filepath):
+    with np.load(filepath) as archive:
+        if 'data' in archive.files:
+            return archive['data']
+        if archive.files:
+            return archive[archive.files[0]]
+    raise ValueError('NPZ contains no arrays')
+
+
+def _read_npz_middle_slice(filepath, name, shape, key):
+    if len(shape) != 3 or key != (slice(None), slice(None), shape[2] // 2):
+        raise ValueError('Streamed NPZ only supports the QC middle slice')
+    targets = np.arange(shape[0] * shape[1], dtype=np.int64) * shape[2] + shape[2] // 2
+    output = np.empty(targets.size, dtype=float).astype(np.float32)
+    offset = 0
+    for chunk in _npz_chunks(filepath, name):
+        flat = np.asarray(chunk).ravel()
+        end = offset + flat.size
+        mask = (targets >= offset) & (targets < end)
+        if mask.any():
+            output[mask] = flat[targets[mask] - offset]
+        offset = end
+    return output.reshape(shape[:2])
+
+
+def _npz_quality_data(filepath):
+    name, shape, fortran, dtype = _read_npz_header(filepath)
+    total = int(np.prod(shape))
+    if total <= 200000:
+        return _load_npz_array(filepath)
+    if fortran:
+        raise ValueError('Large Fortran-order NPZ is not supported by streamed QC')
+    sample = _sample_streamed_chunks(
+        lambda: _npz_chunks(filepath, name), total, dtype
+    )
+    return _StreamedQualityData(
+        shape, sample,
+        lambda key: _read_npz_middle_slice(filepath, name, shape, key),
+        lambda: _load_npz_array(filepath),
+    )
 
 
 def assess_converted_file_quality(
@@ -773,17 +941,7 @@ def assess_converted_file_quality(
         
         rescale = None
         if filepath.endswith('.npz'):
-            with np.load(filepath) as npz:
-                if 'data' in npz.files:
-                    data = npz['data']
-                elif npz.files:
-                    data = npz[npz.files[0]]
-                else:
-                    return ImageQualityResult(
-                        is_low_quality=True,
-                        reasons=[QualityReasons.NO_PIXEL_DATA],
-                        metrics={'filepath': filepath}
-                    )
+            data = _npz_quality_data(filepath)
             # NPZ 文件不受 dcm2niix bug 影响
             orientation_error = False
 

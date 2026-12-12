@@ -1,0 +1,22 @@
+--- a/eventlet/tpool.py
++++ b/eventlet/tpool.py
+@@ -268,17 +268,9 @@
+     _reqq = Queue(maxsize=-1)
+     _rspq = Queue(maxsize=-1)
+ 
+-    # connected socket pair
+-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+-    sock.bind(('127.0.0.1', 0))
+-    sock.listen(1)
+-    csock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+-    csock.connect(sock.getsockname())
+-    csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, True)
+-    _wsock, _addr = sock.accept()
++    # Local thread wakeups use AF_UNIX; do not open a loopback TCP bypass.
++    csock, _wsock = socket.socketpair()
+     _wsock.settimeout(None)
+-    _wsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, True)
+-    sock.close()
+     _rsock = greenio.GreenSocket(csock)
+     _rsock.settimeout(None)
+ 

@@ -185,7 +185,7 @@ logger = setup_logging()
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode=SOCKETIO_ASYNC_MODE)
 
 # ============ 任务队列系统配置 ============
-MAX_CONCURRENT_TASKS = 3  # 最大并发任务数
+MAX_CONCURRENT_TASKS = int(os.getenv('MAX_CONCURRENT_TASKS', '3'))  # 最大并发任务数
 TASK_QUEUE_MAX_SIZE = 100  # 任务队列最大长度
 
 # 全局线程池执行器 - 限制并发数
@@ -1112,7 +1112,7 @@ def download_client_script():
     cli_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cli', file_name)
     return send_file(cli_path, as_attachment=True, download_name=file_name, mimetype='text/x-python')
 
-def _find_reusable_single_task(accession_number, options):
+def _find_reusable_single_task(accession_number, options, *, capture_identity=None):
     """查找客户端重连时可复用的同工作负载任务，避免重复 PACS 下载。"""
     cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options)
     with _task_lock:
@@ -1121,6 +1121,9 @@ def _find_reusable_single_task(accession_number, options):
         if task.task_type != 'single' or task.status not in ('pending', 'running'):
             continue
         if getattr(task, 'slot_released', False):
+            continue
+        capture = getattr(task, 'research_ct_capture', None)
+        if (capture[:2] if capture is not None else None) != capture_identity:
             continue
         params = task.parameters or {}
         if params.get('accession_number') != accession_number:
@@ -1145,13 +1148,28 @@ def process_single():
         if not accession_number:
             return jsonify({'error': 'Please provide AccessionNumber'}), 400
 
+        if not isinstance(options, dict):
+            return jsonify({'error': 'Invalid processing options'}), 400
+        capture = None
+        if 'research_ct_capture' in data:
+            from src.research_export import ct_capture_bridge
+            from src.research_export.cohorts import CohortDenied
+            try:
+                capture = ct_capture_bridge.authorize_request(data['research_ct_capture'], accession_number,
+                                                              options, request.remote_addr)
+            except (CohortDenied, ImportError):
+                return jsonify({'error': 'CT capture request rejected'}), 403
+
         # INFO 级审计：记录提交来源与完整 options（历史上出现过客户端自定义
         # derived_keywords 覆盖默认列表导致过滤漏网，DEBUG 级日志无法事后溯源）
         logger.info(f"process_single submit: IP={request.remote_addr}, accession={accession_number}, options={options}")
 
         # 查找与登记必须在同一临界区，避免并发重试创建重复任务。
         with _task_lock:
-            existing_task = _find_reusable_single_task(accession_number, options)
+            if capture is None:
+                existing_task = _find_reusable_single_task(accession_number, options)
+            else:
+                existing_task = _find_reusable_single_task(accession_number, options, capture_identity=capture[:2])
             if existing_task is not None:
                 logger.info(
                     f"Reusing task {existing_task.task_id} for reconnecting client "
@@ -1170,6 +1188,8 @@ def process_single():
                 'accession_number': accession_number,
                 'options': options
             })
+            if capture is not None:
+                task.research_ct_capture = capture
             task.client_ip = request.remote_addr
             processing_tasks[task_id] = task
 
@@ -1587,6 +1607,32 @@ def clear_cache():
     return jsonify({'status': 'started', 'message': 'Cache clearing started in background'})
 
 
+def _linux_cpu_counters():
+    with open('/proc/stat', encoding='ascii') as proc_stat:
+        label, *fields = proc_stat.readline().split()
+    if label != 'cpu' or len(fields) < 4:
+        raise ValueError('Missing aggregate CPU counters')
+    # guest and guest_nice are already included in user and nice.
+    ticks = [int(value) for value in fields[:8]]
+    return sum(ticks), sum(ticks[3:5])
+
+
+def _linux_cpu_percent():
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        total_before, idle_before = _linux_cpu_counters()
+        time.sleep(0.1)
+        total_after, idle_after = _linux_cpu_counters()
+    except (OSError, ValueError):
+        return None
+    total_delta = total_after - total_before
+    if total_delta <= 0:
+        return None
+    idle_delta = min(total_delta, max(0, idle_after - idle_before))
+    return round(100 * (total_delta - idle_delta) / total_delta, 1)
+
+
 @app.route('/api/system/monitoring')
 def get_system_monitoring():
     """Get detailed system monitoring information for the monitoring dashboard."""
@@ -1599,7 +1645,6 @@ def get_system_monitoring():
         has_psutil = True
     except ImportError:
         has_psutil = False
-        logger.warning("psutil not available, using fallback methods for system monitoring")
 
     # 获取磁盘使用情况
     disk_info = {}
@@ -1680,10 +1725,9 @@ def get_system_monitoring():
                 'load_avg': os.getloadavg() if hasattr(os, 'getloadavg') else None
             }
         else:
-            # 没有psutil时的基本CPU信息
             cpu_count = os.cpu_count() or 1
             cpu_info = {
-                'percent': None,  # 无法获取 without psutil
+                'percent': _linux_cpu_percent(),
                 'count': cpu_count,
                 'load_avg': os.getloadavg() if hasattr(os, 'getloadavg') else None
             }
@@ -2007,6 +2051,9 @@ def process_single_task(task):
         # 创建新的DICOM客户端实例
         try:
             task_client = DICOMDownloadClient()
+            task_client.memory_cancel_check = task.is_cancelled
+            if getattr(task, 'research_ct_capture', None):
+                task_client.research_ct_capture = task.research_ct_capture
             task.add_log("DICOM client created successfully")
         except Exception as e:
             task.add_log(f"Failed to create DICOM client: {str(e)}", 'error')
@@ -2128,7 +2175,11 @@ def process_single_task(task):
         task.add_log(f"Created result directory: {result_dir}")
 
         # --- 磁盘缓存检查 ---
-        cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options)
+        capture = getattr(task, 'research_ct_capture', None)
+        if capture is None:
+            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options)
+        else:
+            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options, capture_identity=capture[:2])
         if cache_exists(cache_dir):
             task.update_status('running', 30, 'Loading from disk cache')
             task.add_log(f"Cache hit for {accession_number}, loading from disk...")
@@ -2391,6 +2442,7 @@ def process_batch_task(task):
         
         # 创建新的DICOM客户端实例并登录
         task_client = DICOMDownloadClient()
+        task_client.memory_cancel_check = task.is_cancelled
         
         # 自动登录（兼容性接口：当前DICOM客户端不做真实认证）
         task.add_log("Logging in to DICOM service...")
@@ -2652,6 +2704,7 @@ def process_upload_task(task):
         
         # 创建本地DICOM客户端实例（无需登录，仅用于本地文件处理）
         local_client = DICOMDownloadClient()
+        local_client.memory_cancel_check = task.is_cancelled
         
         # 检查取消标志
         task.check_cancellation("after_client_create")

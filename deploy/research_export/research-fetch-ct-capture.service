@@ -1,0 +1,21 @@
+[Unit]
+Description=Collect approved CT capture addenda from direct DICOM sources
+After=network-online.target research-fetch.service
+Wants=network-online.target
+Requires=research-fetch.service
+
+[Service]
+Type=oneshot
+User=research-fetch
+Group=research-fetch
+WorkingDirectory=/opt/research-fetch
+SupplementaryGroups=research-export-readers
+ExecStart=/usr/bin/python3 -B -m research_export.capture_delivery --config /etc/research-fetch/config.json --scope /etc/research-fetch/ct-capture-delivery.json
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/research/research_exports/.ct-capture-addenda
+RestrictAddressFamilies=AF_INET AF_UNIX
+TimeoutStartSec=7min

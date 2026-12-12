@@ -93,7 +93,39 @@ def _component_values(tokens):
     return {aliases[t] for t in tokens if t in aliases}
 
 
-def water_fat_component(row):
+DUAL_FFE_EVIDENCE = ('ProtocolName', 'SeriesDescription', 'Manufacturer', 'ManufacturerModelName',
+                     'MRAcquisitionType', 'MagneticFieldStrength', 'ImageType', 'ScanningSequence',
+                     'SequenceVariant', 'ScanOptions', 'RepetitionTime', 'EchoTime')
+
+
+def philips_dual_ffe_phase(row, cfg):
+    """Phase of the verified 1.5-T breath-hold dual-echo magnitude protocol."""
+    if text_value(row.get('SeriesDescription')).casefold() != 'dual_ffe_bh':
+        return None
+    policy = (cfg or {}).get('classification', {}).get('philips_dual_ffe_bh')
+    if not policy or text_value(row.get('ProtocolName')).casefold() != 'dual_ffe_bh':
+        return None
+    if (text_value(row.get('Manufacturer')).casefold() not in {'philips', 'philips medical systems'}
+            or text_value(row.get('ManufacturerModelName')).casefold() not in policy['models']
+            or text_value(row.get('MRAcquisitionType')).upper() != '2D'
+            or number(row.get('MagneticFieldStrength')) != policy['field_strength_t']
+            or text_value(row.get('mr_heterogeneous')).lower() == 'true'
+            or text_value(row.get('mr_index_status')).lower() in {'incomplete', 'failed'}
+            or text_value(row.get('SteadyStatePulseSequence')).upper() not in {'', 'NONE'}
+            or parse_multivalue(row.get('ScanningSequence')) != ['GR']
+            or parse_multivalue(row.get('SequenceVariant')) != ['SS']
+            or parse_multivalue(row.get('ScanOptions')) != ['SP']
+            or parse_multivalue(row.get('ImageType')) != ['ORIGINAL', 'PRIMARY', 'M_FFE', 'M', 'FFE']):
+        return None
+    tr, te = number(row.get('RepetitionTime')), number(row.get('EchoTime'))
+    low_tr, high_tr = policy['repetition_ms']
+    if tr is None or te is None or not low_tr <= tr <= high_tr:
+        return None
+    return next((phase for phase, center in policy['echo_ms'].items()
+                 if abs(te - center) <= policy['echo_tolerance_ms']), None)
+
+
+def water_fat_component(row, cfg=None):
     candidates = [(v, 'known', evidence(row, 'ImageType'))
                   for v in _component_values(parse_multivalue(row.get('ImageType')))]
     # Token boundaries prevent "fat" in fatsat/fat sat/fat suppression becoming a fat image.
@@ -114,7 +146,10 @@ def water_fat_component(row):
         })
     candidates += [(v, 'inferred', evidence(row, 'ProtocolName', 'SeriesDescription'))
                    for v, pattern in patterns.items() if re.search(pattern, name)]
-    return resolve(candidates, 'water-fat-component')
+    phase = philips_dual_ffe_phase(row, cfg)
+    if phase:
+        candidates.append((phase, 'inferred', evidence(row, *DUAL_FFE_EVIDENCE)))
+    return resolve(candidates, 'philips-dual-ffe-bh-phase' if phase else 'water-fat-component')
 
 
 def field_thresholds(row, cfg):
@@ -138,7 +173,7 @@ def is_stir_candidate(row, cfg):
 
 def fat_attributes(row, cfg):
     name = name_text(row)
-    component = water_fat_component(row)
+    component = water_fat_component(row, cfg)
     separation = fact('DIXON', 'inferred', evidence(row, 'ProtocolName', 'SeriesDescription'),
                       'dixon-name') if 'dixon' in name else fact(rule_id='dixon-unknown')
     candidates = []
@@ -148,18 +183,22 @@ def fat_attributes(row, cfg):
     elif suppression == 'NONE':
         # NONE only rules out spectral suppression, not STIR or water excitation.
         pass
+    generic = []
     if 'FS' in parse_multivalue(row.get('ScanOptions')):
-        candidates.append(('SPECTRAL', 'inferred', evidence(row, 'ScanOptions')))
+        generic.extend(evidence(row, 'ScanOptions'))
+    if re.search(r'(?<![a-z])(?:fs|fat[ _-]?sat(?:uration)?|fat[ _-]?suppression)(?![a-z])', name):
+        generic.extend(evidence(row, 'ProtocolName', 'SeriesDescription'))
     patterns = {'STIR': r'(?<![a-z])stir(?![a-z])', 'SPAIR': r'spair',
                 'WATER_EXCITATION': r'water[ _-]?exc(?:itation)?',
-                'SPECTRAL': r'(?<![a-z])(?:fs|fat[ _-]?sat(?:uration)?|fat[ _-]?suppression|sp[ei]r)(?![a-z])'}
+                'SPECTRAL': r'(?<![a-z])sp[ei]r(?![a-z])'}
     for method, pattern in patterns.items():
         if re.search(pattern, name):
             candidates.append((method, 'inferred', evidence(row, 'ProtocolName', 'SeriesDescription')))
     if is_stir_candidate(row, cfg):
         candidates.append(('STIR', 'inferred', evidence(row, 'ScanningSequence', 'InversionRecovery',
                                                      'InversionTime', 'MagneticFieldStrength')))
-    # SPAIR is a more specific spectral technique; FS + SPAIR is not a contradiction.
+    # A generic FS flag supplies nominal evidence. Only method-specific tags or names
+    # enter the method decision. SPAIR refines compatible spectral evidence.
     if any(v == 'SPAIR' for v, _, _ in candidates):
         candidates = [(v, s, e) for v, s, e in candidates if v != 'SPECTRAL']
     method = resolve(candidates, 'fat-suppression-technique')
@@ -170,10 +209,13 @@ def fat_attributes(row, cfg):
         nominal = fact(True, component['status'], component['evidence'], 'water-only-fat-removal')
     elif component['value'] in ('FAT_ONLY', 'IN_PHASE', 'OPPOSED_PHASE'):
         nominal = fact(False, component['status'], component['evidence'], 'component-not-fat-suppressed')
-        if method['value'] != 'UNKNOWN':
-            nominal = fact('CONFLICT', 'conflict', component['evidence'] + method['evidence'], 'component-suppression-conflict')
+        if method['value'] != 'UNKNOWN' or generic:
+            nominal = fact('CONFLICT', 'conflict', component['evidence'] + method['evidence'] + generic,
+                           'component-suppression-conflict')
     elif method['value'] != 'UNKNOWN':
-        nominal = fact(True, method['status'], method['evidence'], 'suppression-intent')
+        nominal = fact(True, method['status'], method['evidence'] + generic, 'suppression-intent')
+    elif generic:
+        nominal = fact(True, 'inferred', generic, 'generic-fat-suppression-intent')
     return dict(fat_water_separation=separation, water_fat_component=component,
                 fat_suppression_method=method, nominal_fat_signal_removed=nominal,
                 fat_suppression_effect_observed=fact(rule_id='requires-image-qc'))
@@ -267,6 +309,8 @@ def build_semantics(row, cfg):
     match = re.search(r'(?<![a-z0-9])(t1|t2\*?|pd)(?![a-z0-9])', name)
     if match:
         wc.append((match.group(1).upper(), 'inferred', evidence(row, 'ProtocolName', 'SeriesDescription')))
+    if philips_dual_ffe_phase(row, cfg):
+        wc.append(('T1', 'inferred', evidence(row, *DUAL_FFE_EVIDENCE)))
     attrs['contrast_weighting'] = resolve(wc, 'contrast-weighting')
     pulse = text_value(row.get('EchoPulseSequence')).upper()
     tokens = parse_multivalue(row.get('ScanningSequence'))
@@ -298,7 +342,8 @@ def build_semantics(row, cfg):
         role = next((r for classes, r in [({'ADC', 'FA_MAP', 'T1_MAP', 'T2_MAP'}, 'QUANTITATIVE_MAP'),
                                          ({'DWI', 'DTI'}, 'DIFFUSION'), ({'SUBTRACTION'}, 'SUBTRACTION'),
                                          ({'MIP'}, 'PROJECTION')]
-                     if seq in classes), 'ANATOMICAL' if seq.startswith(('T1_', 'T2_', 'PD_')) else 'UNKNOWN')
+                     if seq in classes), 'ANATOMICAL'
+                    if seq == 'GRE_STEADY_STATE' or seq.startswith(('T1_', 'T2_', 'PD_')) else 'UNKNOWN')
     attrs['image_role'] = fact(role, 'inferred' if role != 'UNKNOWN' else 'unknown',
                                evidence(row, 'ProtocolName', 'SeriesDescription', 'sequenceClass'), 'image-role')
     attrs['eligible_for_diagnostic_training'] = fact(False, 'inferred', attrs['image_role']['evidence'], 'localizer-policy') if role == 'LOCALIZER' else fact(rule_id='task-policy-unvalidated')

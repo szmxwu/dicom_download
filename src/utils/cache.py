@@ -147,10 +147,13 @@ def _compute_param_hash(accession_number: str, options: Dict) -> str:
     return hashlib.md5(param_str.encode("utf-8")).hexdigest()[:8]
 
 
-def get_cache_dir(results_base_dir: str, accession_number: str, options: Dict) -> str:
+def get_cache_dir(results_base_dir: str, accession_number: str, options: Dict, *, capture_identity=None) -> str:
     """获取缓存目录路径。"""
     sanitized = _sanitize_accession(accession_number)
     param_hash = _compute_param_hash(accession_number, options)
+    if capture_identity is not None:
+        payload = json.dumps([param_hash, capture_identity], sort_keys=True, separators=(",", ":"))
+        param_hash = "ct_" + hashlib.sha256(payload.encode()).hexdigest()[:32]
     return os.path.join(results_base_dir, CACHE_DIR_NAME, f"{sanitized}_{param_hash}")
 
 

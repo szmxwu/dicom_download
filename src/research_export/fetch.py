@@ -1,6 +1,7 @@
 """217 certificate-owning local service. Agent submits IDs, never URLs or keys."""
-import errno,grp,subprocess,shutil
+import errno,grp,subprocess,shutil,tempfile
 import http.client
+import traceback
 import urllib.error
 import argparse,hashlib,json,os,pwd,re,secrets,socket,ssl,stat,struct,threading,time,urllib.request
 from pathlib import Path
@@ -15,22 +16,64 @@ def error_code(error):
   if error.code in (412,416):return 'VERSION_MISMATCH'
   if error.code in (429,503):return 'RETRY_LATER'
   return 'UPSTREAM_UNAVAILABLE'
- allowed={'unknown_grant','invalid_export','manifest_limit','manifest_identity','invalid_artifact','cache_path','cache_link','existing_cache_requires_review','partial_identity','range_identity','size_limit','content_digest','caller_denied','invalid_grant','invalid_job','unknown_job','job_scope','busy','job_limit','operation_denied','request_limit','reply_limit'}
+ allowed={'unknown_grant','invalid_export','manifest_limit','manifest_identity','invalid_artifact','cache_path','cache_link','existing_cache_requires_review','partial_identity','range_identity','size_limit','content_digest','caller_denied','invalid_grant','invalid_job','unknown_job','job_scope','busy','job_limit','operation_denied','request_limit','reply_limit','cohort_state_invalid','cohort_metadata_not_ready'}
  if isinstance(error,ValueError) and str(error) in allowed:return str(error).upper()
  if isinstance(error,OSError):return 'SERVICE_UNAVAILABLE'
  return 'REQUEST_FAILED'
 
+def failure_diagnostic(error):
+ # Exception messages and data paths may contain sensitive upstream content.
+ # Keep only the installed code location, never the message or local variables.
+ return {'exception_type':type(error).__name__,'locations':[{'module':Path(f.filename).name,'function':f.name,'line':f.lineno} for f in traceback.extract_tb(error.__traceback__)[-6:]]}
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs):return None
+
+def notify_systemd(message):
+ address=os.environ.get('NOTIFY_SOCKET')
+ if not address:return False
+ if address.startswith('@'):address='\0'+address[1:]
+ try:
+  with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as connection:
+   connection.settimeout(1);connection.connect(address);connection.sendall(message.encode())
+  return True
+ except OSError:return False
+
+def watchdog_healthy(queue,now=None):
+ now=time.time() if now is None else now
+ follower=queue.cohorts;health=follower.health()
+ return (all(thread.is_alive() for thread in queue.workers)
+         and bool(queue.workers) and follower.thread is not None and follower.thread.is_alive()
+         and follower.lease_thread is not None and follower.lease_thread.is_alive()
+         and 0<=now-health.get('updated_at',0)<=120
+         and 0<=now-health.get('lease_heartbeat',{}).get('updated_at',0)<=180)
+
+def start_watchdog(queue):
+ if not os.environ.get('NOTIFY_SOCKET'):return None
+ notify_systemd('READY=1\nSTATUS=Approved download queue ready')
+ stop=threading.Event();started=time.monotonic()
+ def run():
+  while not stop.wait(15):
+   try:healthy=time.monotonic()-started<90 or watchdog_healthy(queue)
+   except Exception:healthy=False
+   if healthy:notify_systemd('WATCHDOG=1')
+   else:notify_systemd('STATUS=Download observer stale; automatic recovery pending')
+ threading.Thread(target=run,name='research-fetch-watchdog',daemon=True).start()
+ return stop
+
 class Fetch:
  def __init__(self,config):
   self.config=Path(config);self.lock=threading.Lock();self.busy=False;self.jobs={};self.started=[];self.leases={}
  def settings(self,gid):
   c=json.loads(self.config.read_text())
-  if c['server']!='https://192.0.0.193:8443' or gid not in c['grants']:raise ValueError('unknown_grant')
-  context=ssl.create_default_context(cafile=c['ca']);context.minimum_version=ssl.TLSVersion.TLSv1_2;context.load_cert_chain(c['certificate'],c['key'])
+  from .cohort_fetch import configured_grants
+  endpoints={};grants=configured_grants(c,endpoints)
+  if c['server']!='https://192.0.0.193:8443' or gid not in grants:raise ValueError('unknown_grant')
+  from .direct_site import tls_context
+  endpoint=endpoints.get(gid,c['server'])
+  context=tls_context(c,endpoint)
   opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
-  return c,c['grants'][gid],opener
+  return dict(c,server=endpoint),grants[gid],opener
  def renew_lease(self,gid):
   old=self.leases.get(gid)
   if old and time.monotonic()<old['refresh_at']:return old.get('token')
@@ -66,7 +109,54 @@ class Fetch:
   if len(data)>2*1024**2:raise ValueError('manifest_limit')
   m=json.loads(data)
   if m['export_id']!=e:raise ValueError('manifest_identity')
+  dynamic=Path(c['state'])/'cohort-grants.json'
+  row=None
+  if dynamic.exists():
+   from .cohort_fetch import read_client_snapshot,GRANT_STATE_LIMIT
+   row=read_client_snapshot(dynamic,GRANT_STATE_LIMIT).get(gid)
+   if row and (m['project_id']!=row['project_id'] or e!=row['export_id']):raise ValueError('manifest_identity')
+  if m.get('authorization',{}).get('validation')=='FORMAT_RECOVERY_QC_ONLY':
+   self.archive_qc_manifest(c,row,m)
   return m
+ def archive_qc_manifest(self,c,row,m):
+  artifacts=m['artifacts'];authorization=m['authorization']
+  if (not row or m['project_id']!='breast_cancer' or
+      authorization.get('format_recovery',{}).get('requires_project_review') is not True or
+      not isinstance(m.get('excluded_files'),list) or not artifacts or
+      any(not re.fullmatch(ID,a['artifact_id']) or a['format'] not in {'.nii','.nii.gz','.png','.xlsx'}
+          or a.get('publication_role')!='QC_ONLY' for a in artifacts)):
+   raise ValueError('manifest_identity')
+  full={**m,'artifacts':[{**a,'file':a['artifact_id']+a['format']} for a in artifacts]}
+  raw=(json.dumps(full,sort_keys=True)+'\n').encode()
+  if hashlib.sha256(raw).hexdigest()!=row.get('manifest_sha256'):raise ValueError('manifest_identity')
+  root=Path(c['downloads']);directory=root/m['export_id']
+  if root.is_symlink() or directory.is_symlink():raise ValueError('cache_path')
+  directory.mkdir(exist_ok=True,mode=0o750)
+  destination=directory/'manifest.qc.json'
+  if destination.is_symlink():raise ValueError('cache_path')
+  if destination.exists():
+   if destination.read_bytes()!=raw:raise ValueError('manifest_identity')
+   return
+  with tempfile.NamedTemporaryFile(dir=directory,prefix='.manifest-qc-',delete=False) as out:
+   tmp=Path(out.name)
+   try:
+    os.fchmod(out.fileno(),0o640)
+    out.write(raw);out.flush();os.fsync(out.fileno())
+    os.replace(tmp,destination)
+    self.durable_identity(destination)
+   finally:tmp.unlink(missing_ok=True)
+ def durable_identity(self,path):
+  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+  try:
+   st=os.fstat(fd)
+   if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_mode&0o022:raise ValueError('cache_link')
+   os.fsync(fd)
+   identity={k:getattr(st,'st_'+k) for k in ['dev','ino','size','mtime_ns','ctime_ns']}
+  finally:os.close(fd)
+  parent=os.open(Path(path).parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+  try:os.fsync(parent)
+  finally:os.close(parent)
+  return identity
  def download(self,gid,aid,jid):
   job=self.jobs[jid]
   try:
@@ -75,6 +165,9 @@ class Fetch:
    c,_,_=self.settings(gid);root=Path(c['downloads']);directory=root/m['export_id']
    if root.is_symlink() or directory.is_symlink():raise ValueError('cache_path')
    directory.mkdir(exist_ok=True,mode=0o750)
+   root_fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+   try:os.fsync(root_fd)
+   finally:os.close(root_fd)
    path=directory/(aid+a['format']);partial=directory/(aid+a['format']+'.partial')
    if path.exists():
     if path.is_symlink() or path.stat().st_nlink!=1:raise ValueError('cache_link')
@@ -82,7 +175,7 @@ class Fetch:
     with path.open('rb') as cached:
      for block in iter(lambda:cached.read(1024*1024),b''):h.update(block)
     h=h.hexdigest()
-    if h==a['sha256']:job.update(state='SUCCEEDED',path=str(path),sha256=h);return
+    if h==a['sha256']:job.update(state='SUCCEEDED',path=str(path),sha256=h,verified_file=self.durable_identity(path));return
     raise ValueError('existing_cache_requires_review')
    fd=os.open(partial,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
    with os.fdopen(fd,'r+b') as out:
@@ -114,8 +207,12 @@ class Fetch:
     out.seek(0);h=hashlib.sha256()
     for b in iter(lambda:out.read(1024*1024),b''):h.update(b)
     if os.fstat(out.fileno()).st_size!=a['bytes'] or h.hexdigest()!=a['sha256']:raise ValueError('content_digest')
-   os.chmod(partial,0o640);os.replace(partial,path);job.update(state='SUCCEEDED',path=str(path),sha256=a['sha256'],received_bytes=a['bytes'],total_bytes=a['bytes'])
-  except Exception as e:job.update(state='FAILED',error=error_code(e))
+   os.chmod(partial,0o640);os.replace(partial,path)
+   directory_fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+   try:os.fsync(directory_fd)
+   finally:os.close(directory_fd)
+   job.update(state='SUCCEEDED',path=str(path),sha256=a['sha256'],verified_file=self.durable_identity(path),received_bytes=a['bytes'],total_bytes=a['bytes'])
+  except Exception as e:job.update(state='FAILED',error=error_code(e),failure_diagnostic=failure_diagnostic(e))
   finally:
    with self.lock:self.busy=False
    self.persist(jid)
@@ -169,7 +266,7 @@ def daemon(config):
    uid=str(pwd.getpwnam(name).pw_uid)
    subprocess.run(['setfacl','-m','u:'+uid+':rx',str(path.parent)],check=True)
    subprocess.run(['setfacl','-m','u:'+uid+':rw',str(path)],check=True)
-  server.listen(4);f.start()
+  server.listen(4);f.start();watchdog=start_watchdog(f)
   try:
    while True:
     conn,_=server.accept()
@@ -178,9 +275,15 @@ def daemon(config):
       conn.settimeout(5);_,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12));data=conn.recv(4097)
       if len(data)>4096:raise ValueError('request_limit')
       answer=f.call(json.loads(data),uid)
-     except Exception as e:answer={'error':error_code(e)}
-     conn.sendall(json.dumps(answer).encode()+b'\n')
-  finally:f.stop();path.unlink(missing_ok=True)
+     except Exception as e:answer={'error':error_code(e),'diagnostic':failure_diagnostic(e)}
+     # A timed-out local client must not kill the durable transfer workers.
+     # Its command may already have committed; the original ID is reconciled
+     # by the next request rather than replayed here.
+     try:conn.sendall(json.dumps(answer).encode()+b'\n')
+     except OSError:pass
+  finally:
+   if watchdog is not None:watchdog.set();notify_systemd('STOPPING=1')
+   f.stop();path.unlink(missing_ok=True)
 
 def client(request,path='/run/research-fetch/request.sock'):
  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
@@ -194,12 +297,24 @@ def client(request,path='/run/research-fetch/request.sock'):
 
 def main():
  p=argparse.ArgumentParser();sub=p.add_subparsers(dest='op',required=True);a=sub.add_parser('serve');a.add_argument('--config',required=True)
+ sub.add_parser('health')
+ sub.add_parser('recover',help='Recover only this fixed local download service; preserve approval, queue and partial files.')
  for name in ('manifest','download','batch','job','wait','resume'):
   a=sub.add_parser(name);a.add_argument('grant_id')
   if name=='download':a.add_argument('artifact_id')
   if name in ('job','wait','resume'):a.add_argument('job_id')
+ for name in ('cohort_start','cohort_status','cohort_cancel','cohort_resume'):
+  a=sub.add_parser(name);a.add_argument('cohort_id')
  args=p.parse_args()
  if args.op=='serve':daemon(args.config);return
+ if args.op=='recover':
+  raise SystemExit(subprocess.run(['/usr/bin/sudo','-n','/usr/local/libexec/research-fetch-recover'],env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'}).returncode)
+ if args.op=='health':
+  print(json.dumps(client({'operation':'health'}),indent=2));return
+ if args.op.startswith('cohort_'):
+  reply=client({'operation':args.op,'cohort_id':args.cohort_id});print(json.dumps(reply,indent=2))
+  if 'error' in reply:raise SystemExit(1)
+  return
  r={'operation':'job' if args.op=='wait' else args.op,'grant_id':args.grant_id}
  if args.op=='download':r['artifact_id']=args.artifact_id
  if args.op in ('job','wait','resume'):r['job_id']=args.job_id

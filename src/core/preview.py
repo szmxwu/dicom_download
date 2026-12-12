@@ -1522,7 +1522,9 @@ def generate_series_preview(
     sample_dcm,
     modality: str,
     sanitize_folder_name: Callable[[str], str],
-    cache_data=None
+    cache_data=None,
+    *,
+    on_ct_preview=None,
 ) -> Optional[str]:
     """
     生成序列预览图
@@ -1567,6 +1569,20 @@ def generate_series_preview(
             return None
 
         modality = (modality or '').upper()
+
+        def source_identity(volume):
+            if modality == 'CT' and on_ct_preview is not None:
+                try:
+                    current = os.stat(volume, follow_symlinks=False)
+                    return current.st_dev, current.st_ino, current.st_size, current.st_ctime_ns
+                except OSError:
+                    return None
+            return None
+
+        def record_preview(volume, preview, before):
+            if preview and before is not None and before == source_identity(volume):
+                on_ct_preview(volume, preview)
+            return preview
 
         # 判断是否为2D X射线模态
         is_2d_xray = modality in ['DR', 'MG', 'DX', 'CR', 'RF']
@@ -1616,6 +1632,7 @@ def generate_series_preview(
                 preview_idx = len(output_files) // 2
                 preview_file = output_files[preview_idx]
                 is_3d = False
+                before = source_identity(preview_file)
 
                 preview_path = _generate_single_preview(
                     preview_file=preview_file,
@@ -1629,10 +1646,11 @@ def generate_series_preview(
                     output_suffix="",
                     cache_data=cache_data
                 )
-                return preview_path
+                return record_preview(preview_file, preview_path, before)
             else:
                 # 3D模态：生成三视图预览
                 preview_file = output_files[0]
+                before = source_identity(preview_file)
 
                 preview_path = _generate_3d_triplane_preview(
                     preview_file=preview_file,
@@ -1642,7 +1660,7 @@ def generate_series_preview(
                     modality=modality,
                     sanitize_folder_name=sanitize_folder_name
                 )
-                return preview_path
+                return record_preview(preview_file, preview_path, before)
             
     except Exception:
         return None

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check 193 DICOM web health every 30 seconds
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

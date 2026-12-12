@@ -2262,7 +2262,7 @@ class DICOMProcessor {
         // 更新CPU使用
         if (data.cpu && !data.cpu.error) {
             const cpuPercentEl = document.getElementById('cpuPercent');
-            if (cpuPercentEl) cpuPercentEl.textContent = `${data.cpu.percent || '--'}%`;
+            if (cpuPercentEl) cpuPercentEl.textContent = Number.isFinite(data.cpu.percent) ? `${data.cpu.percent}%` : '--%';
             const cpuCoresEl = document.getElementById('cpuCores');
             if (cpuCoresEl) cpuCoresEl.textContent = data.cpu.count || '--';
         }

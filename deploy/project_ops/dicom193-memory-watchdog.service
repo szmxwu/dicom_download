@@ -1,0 +1,17 @@
+[Unit]
+Description=Recover 193 DICOM web service from sustained memory reclaim
+After=dicom193-managed.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/dicom193-memory-watchdog.py
+StateDirectory=dicom193-memory-watchdog
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+TimeoutStartSec=145

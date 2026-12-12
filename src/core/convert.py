@@ -21,6 +21,7 @@ DICOM 转换模块。
 from __future__ import annotations
 
 import logging
+import math
 import locale
 import os
 import json
@@ -30,7 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import nibabel as nib
@@ -38,6 +41,7 @@ import numpy as np
 import pydicom
 from pydicom.dataset import FileDataset
 
+from src.core.preview import _LazyReorientedData
 from src.utils.offload import run_cpu_bound
 
 if TYPE_CHECKING:
@@ -117,6 +121,12 @@ def _run_native_subprocess(cmd, timeout, capture_output=True, text=True):
             message = f'Timeout after {timeout}s'
             err = (err + '\n' + message) if text else err + b'\n' + message.encode()
         return native.CompletedProcess(cmd, -1 if timed_out else proc.returncode, out, err)
+
+
+def _record_research_ct(client, modality, volume_path, dicom_files):
+    if modality == 'CT' and getattr(client, 'research_ct_capture', None):
+        from src.research_export.ct_capture_bridge import capture_before_cleanup
+        run_cpu_bound(capture_before_cleanup, client, modality, volume_path, dicom_files)
 
 
 def _build_conversion_entry(output_file: str, dcm: FileDataset, file_index: Optional[int] = None, source_file: Optional[str] = None) -> Dict[str, str]:
@@ -353,62 +363,61 @@ def _safe_as_closest_canonical(img: Any) -> Any:
 
 
 def normalize_and_save_npz(nii_path_or_img, npz_path: str) -> None:
-    """
-    归一化并保存 NIfTI 数据为 NPZ 压缩格式。
+    """按 canonical Z 轴分块归一化，并流式写出 float32 NPZ。
 
-    加载 NIfTI 文件（或直接使用传入的 nibabel 图像对象），将其转换为标准方向（canonical），
-    对数据在各轴上进行翻转，并重新排列维度顺序为 (Z, Y, X)，
-    最后以 float32 类型压缩保存为 NPZ 格式。
-
-    参数:
-        nii_path_or_img: 输入 NIfTI 文件路径(str)或 nib.Nifti1Image 对象
-        npz_path: 输出 NPZ 文件路径
+    输出仍为 canonical 后翻转三个空间轴、空间维转为 (Z,Y,X) 的 `data`
+    数组；附加维保持顺序。不会为转换创建 float64/float32 整卷副本。
     """
-    # 支持传入文件路径或 nibabel 图像对象（Python-libs 路径跳过中间 NIfTI 写入）
     if hasattr(nii_path_or_img, 'get_fdata') or hasattr(nii_path_or_img, 'dataobj'):
         img = nii_path_or_img
     else:
         img = nib.load(nii_path_or_img)
-    # 将图像转换为最接近的标准方向（canonical），以统一轴向（通常为 RAS）
-    # 对于 affine 不可分解的文件，先重建可分解 affine 再重试。
-    img_canonical = _safe_as_closest_canonical(img)
-    # 从 Nifti 对象中获取数据数组（通常为 float64），形状如 (X, Y, Z[, T])
-    data = img_canonical.get_fdata()
+    if len(img.shape) < 3:
+        raise ValueError(f"NIfTI data must be at least 3D, got shape={img.shape}")
 
-    if data.ndim < 3:
-        raise ValueError(f"NIfTI data must be at least 3D, got shape={data.shape}")
-
-    # 对数据在每个轴上做反转。具体含义：
-    # - 第一个索引 `[::-1]` 代表在第 0 轴（X）上反转
-    # - 第二个索引 `[::-1]` 代表在第 1 轴（Y）上反转
-    # - 第三个索引 `[::-1]` 代表在第 2 轴（Z）上反转
-    # 这样做通常用于将 NIfTI 的内部存储方向调整为期望的显示/处理方向
-    data = np.flip(data, axis=(0, 1, 2))
-    # 重新排列轴顺序：把空间维从 (X, Y, Z) 变为 (Z, Y, X)，
-    # 若存在第 4 维（如多参数/时间维），则保持在后续维度不变。
-    transpose_axes = [2, 1, 0] + list(range(3, data.ndim))
-    data = np.transpose(data, transpose_axes)
-
-    # 将数据转换为 float32 并以 NPZ 格式写入磁盘。
-    # 压缩策略：当前网络为内外100M，savez_compressed 默认级别6 的 CPU 开销（~58s/600MB）
-    # 远超传输收益。固定使用级别1：压缩率~37%，写入时间~10s/600MB，
-    # 在100M网络下总时间（写+传）最优。可通过环境变量 NPZ_COMPRESS 覆盖。
-    #   0 = np.savez（不压缩）
-    #   1 = np.savez_compressed 级别1（默认，100M网络推荐）
-    #   6 = np.savez_compressed 默认级别6（外网慢速）
-    compress_level = os.environ.get('NPZ_COMPRESS', '1')
-    if compress_level == '1':
-        import zlib
-        old_level = zlib.Z_DEFAULT_COMPRESSION
-        zlib.Z_DEFAULT_COMPRESSION = 1
-        try:
-            np.savez_compressed(npz_path, data=data.astype(np.float32))
-        finally:
-            zlib.Z_DEFAULT_COMPRESSION = old_level
-    elif compress_level == '6':
-        np.savez_compressed(npz_path, data=data.astype(np.float32))
+    try:
+        orientation = nib.io_orientation(img.affine)
+    except Exception:
+        # 与旧 _safe_as_closest_canonical 回退保持一致；正常文件走下方懒索引。
+        canonical = _safe_as_closest_canonical(img)
+        canonical_data = canonical.dataobj
+        shape = canonical.shape
     else:
-        np.savez(npz_path, data=data.astype(np.float32))
+        shape = tuple(
+            img.shape[int(axis)] for axis in np.argsort(orientation[:, 0])
+        ) + tuple(img.shape[3:])
+        if np.array_equal(orientation, [[0, 1], [1, 1], [2, 1]]):
+            canonical_data = img.dataobj
+        else:
+            canonical_data = _LazyReorientedData(img.dataobj, orientation, img.shape)
+
+    trailing = (slice(None),) * (len(shape) - 3)
+    output_shape = (shape[2], shape[1], shape[0]) + tuple(shape[3:])
+    compress_level = os.environ.get('NPZ_COMPRESS', '1')
+    if compress_level == '0':
+        compression, zip_level = zipfile.ZIP_STORED, None
+    elif compress_level == '6':
+        compression, zip_level = zipfile.ZIP_DEFLATED, 6
+    else:
+        compression, zip_level = zipfile.ZIP_DEFLATED, 1
+
+    header = {
+        'descr': np.lib.format.dtype_to_descr(np.dtype(np.float32)),
+        'fortran_order': False,
+        'shape': output_shape,
+    }
+    with zipfile.ZipFile(
+        npz_path, 'w', compression=compression, compresslevel=zip_level, allowZip64=True
+    ) as archive:
+        with archive.open('data.npy', 'w') as output:
+            np.lib.format.write_array_header_1_0(output, header)
+            for output_z in range(shape[2]):
+                canonical_z = shape[2] - 1 - output_z
+                key = (slice(None), slice(None), canonical_z) + trailing
+                block = np.asarray(canonical_data[key])
+                # 旧路径 np.flip(axis=(0,1,2)) + transpose([2,1,0])。
+                block = block[::-1, ::-1, ...].transpose((1, 0) + tuple(range(2, block.ndim)))
+                output.write(np.asarray(block, dtype=np.float32).tobytes(order='C'))
 
 
 # ==============================================================================
@@ -614,8 +623,20 @@ def _layout_matrix(perm: Tuple[int, int, int], flips: Tuple[bool, bool, bool],
     return L
 
 
+def _sample_volume_points(data, points):
+    """Sample an ndarray or the bounded axial planes of a NIfTI proxy."""
+    if isinstance(data, np.ndarray):
+        return data[tuple(points.T)].astype(np.float64)
+    values = np.empty(len(points), dtype=np.float64)
+    for z in np.unique(points[:, 2]):
+        mask = points[:, 2] == z
+        plane = np.asarray(data[:, :, int(z)])
+        values[mask] = plane[points[mask, 0], points[mask, 1]]
+    return values
+
+
 def _probe_content_layout(
-    data: np.ndarray,
+    data,
     sorted_datasets: List[FileDataset],
     max_probe_slices: int = 5,
     slice_loader=None
@@ -677,27 +698,33 @@ def _probe_content_layout(
         return None
     pts = np.asarray(probe_pts, dtype=np.float64)  # (N, 3)
 
-    best_layout = None
-    best_corr = 0.0  # 带符号最佳相关：按绝对值最大选取；强负 = 内容灰度被反转
+    candidates = []
+    homogeneous = np.column_stack((pts, np.ones(len(pts))))
     for perm in itertools.permutations(range(3)):
         expected_shape = tuple(gd_shape[perm[a]] for a in range(3))
         if expected_shape != tuple(data.shape[:3]):
             continue
         for flips in itertools.product([False, True], repeat=3):
             L = _layout_matrix(perm, flips, gd_shape)
-            q = (L[:3, :] @ np.hstack([pts, np.ones((len(pts), 1))]).T)[:3, :]
-            qi = np.round(q).astype(np.int64)
-            if (qi < 0).any():
-                continue
-            if any(qi[a].max() >= data.shape[a] for a in range(3)):
-                continue
-            gathered = data[qi[0], qi[1], qi[2]].astype(np.float64)
-            if gathered.std() < 1e-6:
-                continue
-            corr = float(np.corrcoef(gathered, probe_vals_arr)[0, 1])
-            if abs(corr) > abs(best_corr):
-                best_corr = corr
-                best_layout = L
+            qi = np.rint(homogeneous @ L[:3, :].T).astype(np.int64)
+            if (qi >= 0).all() and (qi < data.shape).all():
+                candidates.append((L, qi))
+    if not candidates:
+        return None
+
+    # Pool coordinates from all layouts before reading compressed planes.
+    points = np.concatenate([coords for _, coords in candidates])
+    unique, inverse = np.unique(points, axis=0, return_inverse=True)
+    values = _sample_volume_points(data, unique)[inverse].reshape(len(candidates), len(pts))
+    best_layout = None
+    best_corr = 0.0
+    for (layout, _), gathered in zip(candidates, values):
+        if gathered.std() < 1e-6:
+            continue
+        corr = float(np.corrcoef(gathered, probe_vals_arr)[0, 1])
+        if abs(corr) > abs(best_corr):
+            best_corr = corr
+            best_layout = layout
     if best_layout is not None and abs(best_corr) >= _PROBE_CORR_THRESHOLD:
         return best_layout, best_corr
     return None
@@ -707,11 +734,20 @@ def _flip_image_axis(data: np.ndarray, affine: np.ndarray, axis: int) -> Tuple[n
     """
     沿指定体素轴翻转数据并同步修正仿射（一致性重排，世界几何不变）。
     """
-    flipped = np.flip(data, axis=axis)
+    return np.flip(data, axis=axis), _flipped_affine(affine, data.shape, axis)
+
+
+def _flipped_affine(affine, shape, axis):
     F = np.eye(4, dtype=np.float64)
     F[axis, axis] = -1.0
-    F[axis, 3] = float(data.shape[axis] - 1)
-    return flipped, affine @ F
+    F[axis, 3] = float(shape[axis] - 1)
+    return affine @ F
+
+
+def _fits_integer(data, dtype):
+    limits = np.iinfo(dtype)
+    return (np.isfinite(data).all() and (data >= limits.min).all()
+            and (data <= limits.max).all() and np.equal(data, np.rint(data)).all())
 
 
 def _rebuild_nifti(img: nib.Nifti1Image, data: np.ndarray, affine: np.ndarray) -> nib.Nifti1Image:
@@ -724,11 +760,9 @@ def _rebuild_nifti(img: nib.Nifti1Image, data: np.ndarray, affine: np.ndarray) -
     # slope. Keep exact integer HU when representable; otherwise keep the
     # actual float dtype instead of introducing a second quantization.
     if np.issubdtype(target_dtype,np.integer) and np.issubdtype(values.dtype,np.floating):
-        limits=np.iinfo(target_dtype);exact_integer=True
-        for chunk in np.nditer(values,flags=['external_loop','buffered'],buffersize=1024*1024):
-            if not (np.isfinite(chunk).all() and (chunk>=limits.min).all() and (chunk<=limits.max).all() and np.equal(chunk,np.rint(chunk)).all()):
-                exact_integer=False;break
-        if exact_integer:values=values.astype(target_dtype)
+        chunks = np.nditer(values, flags=['external_loop', 'buffered'], buffersize=1024*1024)
+        if all(_fits_integer(chunk, target_dtype) for chunk in chunks):
+            values = values.astype(target_dtype)
     new_img = nib.Nifti1Image(values, affine, header)
     new_img.set_data_dtype(values.dtype)
     qcode = int(img.header['qform_code']) if img.header is not None else 1
@@ -743,14 +777,14 @@ def _rebuild_nifti(img: nib.Nifti1Image, data: np.ndarray, affine: np.ndarray) -
     return new_img
 
 
-def verify_and_fix_orientation(
+def _orientation_plan(
     nifti_img: nib.Nifti1Image,
     datasets: List[FileDataset],
     series_name: str = '',
     slice_loader=None
-) -> Tuple[nib.Nifti1Image, Dict[str, Any]]:
+) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    校验 NIfTI 内容+仿射与 DICOM 头描述几何的一致性，必要时校正。
+    校验像素探针与完整 DICOM 几何，计算有证据支持的修正。
 
     流程：重建真值仿射 → 置换矩阵判定 → 探针实测内容布局 →
     仿射不自洽则修正仿射 → 左手性网格（镜像处方）则沿列轴重排去镜像。
@@ -765,7 +799,7 @@ def verify_and_fix_orientation(
         slice_loader: 可选，按排序后序号返回含像素的 Dataset（探针用）
 
     返回:
-        (fixed_img, result)：result 含 action/det_t/flip_axis/corr/message 等字段，
+        (fixed_affine, result)：result 含 action/det_t/flip_axis/corr/message 等字段，
         action ∈ {ok, orientation_mirror_corrected, orientation_not_verifiable, skipped}
     """
     result: Dict[str, Any] = {
@@ -777,21 +811,21 @@ def verify_and_fix_orientation(
         'probe_corr': None,
         'message': ''
     }
+    nifti_affine = np.array(nifti_img.affine, dtype=np.float64)
     try:
-        data = np.asanyarray(nifti_img.dataobj)
+        data = nifti_img.dataobj
         if data.ndim != 3:
             result['action'] = ORIENTATION_CHECK_SKIPPED
             result['message'] = f'non-3D data (ndim={data.ndim}), check skipped'
-            return nifti_img, result
+            return nifti_affine, result
 
         truth = build_dicom_truth_affine(datasets)
         if truth is None:
             result['action'] = ORIENTATION_CHECK_SKIPPED
             result['message'] = 'DICOM geometry missing, inconsistent, or nonuniform; verification skipped'
-            return nifti_img, result
+            return nifti_affine, result
         affine_d, sorted_datasets = truth
 
-        nifti_affine = np.array(nifti_img.affine, dtype=np.float64)
         T = np.linalg.inv(nifti_affine) @ affine_d
         perm = _analyze_signed_permutation(T)
         if perm is not None:
@@ -809,12 +843,10 @@ def verify_and_fix_orientation(
                 # （如 dcm2niix 对 MONOCHROME1 处理不当的已知 bug；MR 偶发反转实证）。
                 # 以源 DICOM 像素为真值还原，再做后续仿射/镜像校验。
                 # max+min-v 在转换器纯反转模型（v'=C-v）下是精确还原。
-                data = float(data.max()) + float(data.min()) - data
-                nifti_img = _rebuild_nifti(nifti_img, data, nifti_affine)
                 result['fixes'].append('grayscale_inversion')
                 logger.warning(
                     "[ORIENTATION] %s: grayscale inversion detected (probe corr=%.4f), "
-                    "content inverted back to match DICOM pixels",
+                    "content correction required to match DICOM pixels",
                     series_name, corr
                 )
             # Check physical corner positions too: a tiny spacing error on a
@@ -829,7 +861,6 @@ def verify_and_fix_orientation(
             if (not np.allclose(layout_matrix, T, atol=_PERM_TOL, rtol=0) or
                     result['max_source_geometry_error_mm'] > .05):
                 # 不自洽（转换器 bug，如纯 Python 路径面内镜像）：修正仿射匹配实测布局
-                nifti_img = _rebuild_nifti(nifti_img, data, fixed_affine)
                 nifti_affine = fixed_affine
                 result['fixes'].append('affine_mismatch')
                 logger.warning(
@@ -841,7 +872,7 @@ def verify_and_fix_orientation(
             # never relayout content based only on handedness or FFS.
             result['action']=ORIENTATION_CHECK_NOT_VERIFIABLE
             result['message']='source pixel layout could not be verified'
-            return nifti_img,result
+            return nifti_affine, result
 
         # The preferred affine alone cannot clear contradictory encoded forms.
         # This branch is reached only after independent source pixel probing.
@@ -849,8 +880,7 @@ def verify_and_fix_orientation(
         sform, scode = nifti_img.get_sform(coded=True)
         forms_mismatch = (not scode or not np.allclose(sform, nifti_affine, atol=1e-3, rtol=0)
                           or (qcode and not np.allclose(qform, nifti_affine, atol=1e-3, rtol=0)))
-        if forms_mismatch:
-            nifti_img = _rebuild_nifti(nifti_img, data, nifti_affine)
+        if forms_mismatch and not result['fixes']:
             result['fixes'].append('geometry_forms_mismatch')
 
         # 左手性网格 = 镜像处方签名：真值网格（规范排序）在 RAS 下 det>0。
@@ -868,10 +898,7 @@ def verify_and_fix_orientation(
                     break
             if flip_axis is None:
                 flip_axis = 1
-            new_data, new_affine = _flip_image_axis(
-                np.asanyarray(nifti_img.dataobj), nifti_affine, flip_axis
-            )
-            nifti_img = _rebuild_nifti(nifti_img, new_data, new_affine)
+            nifti_affine = _flipped_affine(nifti_affine, data.shape, flip_axis)
             result['fixes'].append('mirror_relayout')
             result['flip_axis'] = int(flip_axis)
             logger.warning(
@@ -883,12 +910,95 @@ def verify_and_fix_orientation(
         if result['fixes']:
             result['action'] = ORIENTATION_CHECK_MIRROR_CORRECTED
             result['message'] = ','.join(result['fixes'])
-        return nifti_img, result
+        return nifti_affine, result
     except Exception as e:
         logger.warning("[ORIENTATION] %s: orientation check failed: %s", series_name, e)
         result['action'] = ORIENTATION_CHECK_SKIPPED
         result['message'] = f'check error: {e}'
+        result['fixes'].clear()
+        return nifti_affine, result
+
+
+def verify_and_fix_orientation(nifti_img, datasets, series_name='', slice_loader=None):
+    """Apply verified orientation repairs to a caller's in-memory image."""
+    affine, result = _orientation_plan(nifti_img, datasets, series_name, slice_loader)
+    if not result['fixes']:
         return nifti_img, result
+    try:
+        data = np.asanyarray(nifti_img.dataobj)
+        if 'grayscale_inversion' in result['fixes']:
+            data = float(data.max()) + float(data.min()) - data
+        if result['flip_axis'] is not None:
+            data = np.flip(data, axis=result['flip_axis'])
+        return _rebuild_nifti(nifti_img, data, affine), result
+    except Exception as error:
+        logger.warning("[ORIENTATION] %s: orientation repair failed: %s", series_name, error)
+        result.update(action=ORIENTATION_CHECK_SKIPPED, fixes=[], message=f'check error: {error}')
+        return nifti_img, result
+
+
+def _write_orientation_image(img, affine, result, destination):
+    """Write a corrected 3D NIfTI using axial planes and bounded buffers."""
+    data = img.dataobj
+    h, w, depth = data.shape
+    flip = result['flip_axis']
+    inversion = None
+    if 'grayscale_inversion' in result['fixes']:
+        minimum, maximum = np.inf, -np.inf
+        for z in range(depth):
+            plane = np.asarray(data[:, :, z])
+            minimum = np.minimum(minimum, plane.min())
+            maximum = np.maximum(maximum, plane.max())
+        inversion = float(minimum) + float(maximum)
+
+    def plane_at(z):
+        plane = np.asarray(data[:, :, z])
+        if inversion is not None:
+            plane = inversion - plane
+        if flip in (0, 1):
+            plane = np.flip(plane, axis=flip)
+        return plane
+
+    dtype = plane_at(0).dtype
+    storage_dtype = img.get_data_dtype()
+    if (np.issubdtype(storage_dtype, np.integer) and np.issubdtype(dtype, np.floating)
+            and all(_fits_integer(plane_at(z), storage_dtype) for z in range(depth))):
+        dtype = storage_dtype
+
+    # Use nibabel's header handling for qform, sform, shear and extensions.
+    header = _rebuild_nifti(img, np.zeros((1, 1, 1), dtype=dtype), affine).header
+    header.set_data_shape(data.shape)
+    header.set_data_dtype(dtype)
+    header.set_slope_inter(1.0, 0.0)
+    header.set_data_offset(0)
+    dtype = header.get_data_dtype()
+    reverse_gzip = flip == 2 and str(destination).endswith('.gz')
+    copies = 2 if reverse_gzip else 1
+    directory = Path(destination).parent
+    if shutil.disk_usage(directory).free < copies * h * w * depth * dtype.itemsize + 2 * 1024**2:
+        raise OSError('Insufficient space for bounded NIfTI rewrite')
+
+    def write_planes(stream):
+        header.write_to(stream)
+        if flip == 2:
+            offset = stream.tell()
+        for z in range(depth):
+            plane = np.asarray(plane_at(z), dtype=dtype)
+            if flip == 2:
+                stream.seek(offset + (depth - 1 - z) * h * w * dtype.itemsize)
+            stream.write(plane.tobytes(order='F'))
+
+    if reverse_gzip:
+        # Write reverse planes to an uncompressed scratch file. This avoids
+        # seeking backwards through the original gzip for each slice.
+        with tempfile.TemporaryFile(dir=directory) as scratch:
+            write_planes(scratch)
+            scratch.seek(0)
+            with nib.openers.ImageOpener(destination, 'wb') as output:
+                shutil.copyfileobj(scratch, output, 1024**2)
+    else:
+        with nib.openers.ImageOpener(destination, 'wb') as output:
+            write_planes(output)
 
 
 def verify_and_fix_orientation_file(
@@ -926,7 +1036,7 @@ def verify_and_fix_orientation_file(
         # 与 build_dicom_truth_affine 相同的排序，供探针层定位源文件
         file_of_dataset = {id(ds): f for ds, f in zip(datasets, readable_files)}
 
-        img = nib.load(nifti_path)
+        img = nib.load(nifti_path, keep_file_open=True)
         # 构造按排序后序号读取探针层像素的 loader；
         # verify_and_fix_orientation 内部用同一 _canonical_slice_order 排序，顺序一致
         with_ipp = [(ds, file_of_dataset[id(ds)]) for ds in datasets
@@ -944,19 +1054,21 @@ def verify_and_fix_orientation_file(
             def slice_loader(sorted_idx):
                 return pydicom.dcmread(sorted_files[sorted_idx], force=True)
 
-        fixed_img, result = verify_and_fix_orientation(
+        affine, result = _orientation_plan(
             img, datasets, series_name,
             slice_loader=slice_loader
         )
         if result.get('fixes'):
             temp_dir = os.path.dirname(nifti_path)
-            fd, temp_path = tempfile.mkstemp(suffix='.nii.gz', dir=temp_dir)
+            suffix = '.nii.gz' if str(nifti_path).endswith('.gz') else '.nii'
+            fd, temp_path = tempfile.mkstemp(suffix=suffix, dir=temp_dir)
             try:
                 os.close(fd)
-                nib.save(fixed_img, temp_path)
+                _write_orientation_image(img, affine, result, temp_path)
                 original_stat = os.stat(nifti_path)
-                shutil.move(temp_path, nifti_path)
-                os.chmod(nifti_path, original_stat.st_mode)
+                os.chmod(temp_path, original_stat.st_mode)
+                del img  # Close the original proxy before replacing the file on Windows.
+                os.replace(temp_path, nifti_path)
             finally:
                 if os.path.exists(temp_path):
                     try:
@@ -1566,6 +1678,7 @@ def convert_with_dcm2niix(
                     return {'success':False,'error':'CT geometry not verified; original DICOM retained',
                             'orientation_check':orientation_check}
 
+                _record_research_ct(client, modality, os.path.join(series_dir, nifti_files[0]), dicom_files)
                 try:
                     _remove_source_dicoms(series_dir, dicom_files)
                 except Exception as exc:
@@ -1902,6 +2015,8 @@ def convert_with_python_libs(
         - file_count/slice_count: 文件数或切片数
         - error: 错误信息（失败时）
     """
+    scratch = None
+    scratch_volume = None
     try:
         if dicom_files is None:
             dicom_files = []
@@ -2101,7 +2216,7 @@ def convert_with_python_libs(
         slice_info: List[Tuple[float, str, FileDataset, Optional[List[float]]]] = []
         for filepath in dicom_files:
             try:
-                dcm = pydicom.dcmread(filepath, force=True)
+                dcm = pydicom.dcmread(filepath, force=True, stop_before_pixels=modality == 'CT')
                 if hasattr(dcm, 'ImagePositionPatient'):
                     ipp = [float(v) for v in dcm.ImagePositionPatient]
                     z_pos = ipp[2]
@@ -2128,45 +2243,70 @@ def convert_with_python_libs(
         else:
             slice_info.sort(key=lambda x: x[0])
 
-        slices: List[np.ndarray] = []
-        valid_info: List[Tuple[float, str, FileDataset, Optional[List[float]]]] = []
-        for entry in slice_info:
-            _, _, dcm, ipp = entry
-            if hasattr(dcm, 'pixel_array'):
-                pixel_data = dcm.pixel_array
-                pixel_data = apply_rescale(pixel_data, dcm)
-                pixel_data = apply_photometric(pixel_data, dcm)
-                slices.append(pixel_data)
-                valid_info.append(entry)
-
-        if not slices:
-            return {'success': False, 'error': 'No pixel data found'}
-
-        if modality == 'CT' and len(valid_info) != len(dicom_files):
-            return {'success': False, 'error': 'CT source pixel set incomplete; original DICOM retained'}
-
-        # 同一序列混入不同矩阵尺寸的图像（打印排版/AI 报告等拼装序列）时，
-        # np.stack 会整体崩溃。保留多数派 shape 的切片，丢弃少数派并记录数量。
-        shape_counts = Counter(s.shape for s in slices)
-        if len(shape_counts) > 1:
-            if modality == 'CT':
+        slice_loader = None
+        if modality == 'CT':
+            shapes = {(int(entry[2].Rows), int(entry[2].Columns)) for entry in slice_info}
+            if len(shapes) != 1 or min(next(iter(shapes))) <= 0:
                 return {'success': False, 'error': 'Mixed CT pixel matrices; original DICOM retained'}
-            modal_shape = shape_counts.most_common(1)[0][0]
-            keep_idx = [i for i, s in enumerate(slices) if s.shape == modal_shape]
-            logger.warning(
-                f"   ⚠️  {series_name}: mixed pixel shapes {dict(shape_counts)}, "
-                f"keeping {len(keep_idx)}/{len(slices)} slices with modal shape {modal_shape}"
-            )
-            slices = [slices[i] for i in keep_idx]
-            valid_info = [valid_info[i] for i in keep_idx]
+            shape = (*next(iter(shapes)), len(slice_info))
+            if save_to_disk:
+                floor = max(0, getattr(client, '_download_low_watermark_gb', 0)) * 1024**3
+                required = floor + 3 * math.prod(shape) * np.dtype(np.float32).itemsize + 2 * 1024**2
+                if shutil.disk_usage(series_dir).free < required:
+                    return {'success': False, 'error': 'Insufficient CT scratch space; original DICOM retained'}
+                scratch = tempfile.TemporaryFile(dir=series_dir)
+                scratch_volume = np.memmap(scratch, mode='w+', dtype=np.float32, shape=shape, order='F')
+                volume = scratch_volume
+            else:
+                volume = np.empty(shape, dtype=np.float32, order='F')
+
+            for index, (_, filepath, header, _) in enumerate(slice_info):
+                ds = pydicom.dcmread(filepath, force=True)
+                if str(getattr(ds, 'SOPInstanceUID', '')) != str(header.SOPInstanceUID):
+                    return {'success': False, 'error': 'CT source changed during conversion; original DICOM retained'}
+                plane = ds.pixel_array
+                if plane.shape != shape[:2]:
+                    return {'success': False, 'error': 'Mixed CT pixel matrices; original DICOM retained'}
+                volume[:, :, index] = apply_photometric(apply_rescale(plane, ds), ds)
+                del ds, plane
+            if scratch_volume is not None:
+                scratch_volume.flush()
+            valid_info = slice_info
+
+            def slice_loader(index):
+                return pydicom.dcmread(valid_info[index][1], force=True)
+        else:
+            slices: List[np.ndarray] = []
+            valid_info: List[Tuple[float, str, FileDataset, Optional[List[float]]]] = []
+            for entry in slice_info:
+                _, _, dcm, ipp = entry
+                if hasattr(dcm, 'pixel_array'):
+                    pixel_data = dcm.pixel_array
+                    pixel_data = apply_rescale(pixel_data, dcm)
+                    pixel_data = apply_photometric(pixel_data, dcm)
+                    slices.append(pixel_data)
+                    valid_info.append(entry)
+
+            if not slices:
+                return {'success': False, 'error': 'No pixel data found'}
+
+            # 同一序列混入不同矩阵尺寸的图像（打印排版/AI 报告等拼装序列）时，
+            # np.stack 会整体崩溃。保留多数派 shape 的切片，丢弃少数派并记录数量。
+            shape_counts = Counter(s.shape for s in slices)
+            if len(shape_counts) > 1:
+                modal_shape = shape_counts.most_common(1)[0][0]
+                keep_idx = [i for i, s in enumerate(slices) if s.shape == modal_shape]
+                logger.warning(
+                    f"   ⚠️  {series_name}: mixed pixel shapes {dict(shape_counts)}, "
+                    f"keeping {len(keep_idx)}/{len(slices)} slices with modal shape {modal_shape}"
+                )
+                slices = [slices[i] for i in keep_idx]
+                valid_info = [valid_info[i] for i in keep_idx]
+            volume = np.stack(slices, axis=2)
 
         positions: List[np.ndarray] = [
             np.array(entry[3], dtype=np.float64) for entry in valid_info if entry[3] is not None
         ]
-
-        # DICOM pixel_array is (Rows, Columns)
-        # Stack directly: dim 0 = Rows (vertical), dim 1 = Columns (horizontal), dim 2 = Slices
-        volume = np.stack(slices, axis=2)
 
         if len(positions) > 1:
             slice_spacing = float(np.linalg.norm(positions[1] - positions[0]))
@@ -2192,7 +2332,7 @@ def convert_with_python_libs(
             slice_cosines=actual_step/np.linalg.norm(actual_step)
         affine = build_affine_from_dicom(first_dcm, slice_spacing=slice_spacing, slice_cosines=slice_cosines)
 
-        nifti_img = nib.Nifti1Image(volume.astype(np.float32), affine)
+        nifti_img = nib.Nifti1Image(volume.astype(np.float32, copy=False), affine)
 
         # 对于缺少 IOP 的序列，不使用 canonical 转换以避免方向问题。
         # affine 含 NaN/inf（几何头损坏）时 nibabel io_orientation 的 SVD 会直接
@@ -2202,30 +2342,46 @@ def convert_with_python_libs(
         # 否则：保持原方向，build_affine_from_dicom 已经处理了回退方案
 
         # 方向一致性校验与镜像校正（内存中完成后再写盘）
-        nifti_img, orientation_check = verify_and_fix_orientation(
-            nifti_img, [dcm for _, _, dcm, _ in valid_info], series_name
-        )
+        headers = [dcm for _, _, dcm, _ in valid_info]
+        if scratch_volume is not None:
+            verified_affine, orientation_check = _orientation_plan(nifti_img, headers, series_name, slice_loader)
+        else:
+            nifti_img, orientation_check = verify_and_fix_orientation(nifti_img, headers, series_name, slice_loader)
 
         if modality=='CT' and orientation_check.get('action') not in (ORIENTATION_CHECK_OK,ORIENTATION_CHECK_MIRROR_CORRECTED):
             return {'success':False,'error':'CT geometry not verified; original DICOM retained',
                     'orientation_check':orientation_check}
 
+        if modality == 'CT' and getattr(client, 'research_ct_capture', None):
+            # The verified affine comes from DICOM patient positions and spacing in millimetres.
+            nifti_img.header.set_xyzt_units(xyz='mm')
         output_filename = f"{client._sanitize_folder_name(series_name)}.nii.gz"
 
         if save_to_disk:
             output_path = os.path.join(series_dir, output_filename)
-            nib.save(nifti_img, output_path)
+            if scratch_volume is None:
+                nib.save(nifti_img, output_path)
+            else:
+                fd, pending_path = tempfile.mkstemp(suffix='.nii.gz', dir=series_dir)
+                os.close(fd)
+                try:
+                    _write_orientation_image(nifti_img, verified_affine, orientation_check, pending_path)
+                    os.replace(pending_path, output_path)
+                finally:
+                    if os.path.exists(pending_path):
+                        os.unlink(pending_path)
 
             client._ensure_metadata_cache(series_dir, series_name, dicom_files, modality)
             client._record_orientation_check(series_dir, orientation_check)
+            _record_research_ct(client, modality, output_path, dicom_files)
             try:
                 _remove_source_dicoms(series_dir, dicom_files)
             except Exception as exc:
                 return {'success': False, 'error': f'Failed to remove source DICOM after conversion: {exc}'}
 
-            print(f"   ✅ Python libs conversion succeeded: {output_filename} ({len(slices)} slices)")
+            print(f"   ✅ Python libs conversion succeeded: {output_filename} ({len(valid_info)} slices)")
         else:
-            print(f"   ✅ Python libs conversion succeeded (in-memory): {output_filename} ({len(slices)} slices)")
+            print(f"   ✅ Python libs conversion succeeded (in-memory): {output_filename} ({len(valid_info)} slices)")
 
         result = {
             'success': True,
@@ -2233,7 +2389,7 @@ def convert_with_python_libs(
             'modality': modality,
             'conversion_mode': 'series',
             'output_file': output_filename,
-            'slice_count': len(slices),
+            'slice_count': len(valid_info),
             'orientation_check': orientation_check
         }
         if not save_to_disk:
@@ -2242,3 +2398,10 @@ def convert_with_python_libs(
 
     except Exception as e:
         return {'success': False, 'error': str(e)}
+    finally:
+        try:
+            if scratch_volume is not None:
+                scratch_volume._mmap.close()
+        finally:
+            if scratch is not None:
+                scratch.close()

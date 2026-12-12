@@ -3,13 +3,21 @@ import gzip,hashlib,hmac,json,os,re,secrets,shutil,stat,struct,time,zipfile
 from pathlib import Path
 import numpy as np
 import nibabel as nib
-from PIL import Image
+from PIL import Image,UnidentifiedImageError
 from openpyxl import load_workbook,Workbook
+from openpyxl.utils.exceptions import InvalidFileException
+from .bounded_output import BoundedOutput,OutputLimit
 
 POLICY='research-v1'
 EXTENSIONS=('.nii.gz','.nii','.npz','.png','.xlsx')
 NUMERIC_FIELDS={'Rows','Columns','SliceThickness','PixelSpacing','WindowCenter','WindowWidth','KVP','XRayTubeCurrent','ExposureTime','Exposure','InstanceNumber','SeriesNumber','Low_quality','FileIndex','TotalFilesInSeries','FilesReadForMetadata','SliceLocation','ImagePositionPatient','ImageOrientationPatient'}
 CATEGORICAL={'Modality':{'CT','MR','DX','CR','DR','MG','OT'},'BodyPartExamined':{'HEAD','CHEST','ABDOMEN','PELVIS','SPINE','KNEE','ANKLE','WRIST','ELBOW','HIP','SHOULDER','FOOT','HAND','SKULL','NECK','LIMB'}}
+MR_AUXILIARY_FORMAT_REJECTIONS={'constant_nifti','unsupported_nifti_pixel_type','constant_preview_requires_review'}
+QC_RECOVERY_FORMAT_REJECTIONS=MR_AUXILIARY_FORMAT_REJECTIONS|{
+ 'invalid_nifti','paired_nifti_unsupported','invalid_nifti_offset','nifti_payload_limit',
+ 'truncated_nifti','nonfinite_nifti','unexpected_nifti_trailing_bytes','invalid_image_shape',
+ 'format_decode_rejected','png_dimensions','png_mode'}
+
 class Rejected(ValueError):pass
 
 def digest(path):
@@ -37,7 +45,8 @@ def copy_bounded(src,dst,limit=8*1024**3):
   if total>limit:raise Rejected('decoded_size_limit')
   dst.write(b)
 
-def clean_nifti(src,dst):
+def clean_nifti(src,dst,limit=None,min_free=0,compresslevel=9):
+ if type(compresslevel)!=int or not 1<=compresslevel<=9:raise Rejected("nifti_compression_level")
  opener=gzip.open if src.name.endswith('.gz') else open
  with opener(src,'rb') as f:
   block=f.read(4)
@@ -52,8 +61,8 @@ def clean_nifti(src,dst):
    if header.structarr.dtype[field].kind in ('S','U') and field!='magic':header[field]=b''
   f.read(offset-size)
   if dst.name.endswith('.gz'):
-   stream=gzip.GzipFile(filename='',mode='wb',fileobj=dst.open('wb'),mtime=0)
-  else:stream=dst.open('wb')
+   stream=gzip.GzipFile(filename='',mode='wb',fileobj=BoundedOutput(dst,limit,min_free),mtime=0,compresslevel=compresslevel)
+  else:stream=BoundedOutput(dst,limit,min_free)
   with stream as out:
    out.write(header.binaryblock);out.write(bytes(offset-size))
    expected=int(np.prod(header.get_data_shape(),dtype=object))*header.get_data_dtype().itemsize
@@ -75,7 +84,7 @@ def clean_nifti(src,dst):
  image=nib.load(str(dst))
  if not all(x>0 for x in image.shape):raise Rejected('invalid_image_shape')
 
-def clean_npz(src,dst):
+def clean_npz(src,dst,limit=None,min_free=0):
  allowed={'data','image','volume','spacing','origin','direction','affine'}
  with zipfile.ZipFile(src) as z:
   if sum(x.file_size for x in z.infolist())>2*1024**3 or len(z.infolist())>16:raise Rejected('npz_limits')
@@ -99,9 +108,9 @@ def clean_npz(src,dst):
    if value.dtype.kind not in 'biufc' or not np.isfinite(value).all():raise Rejected('npz_non_numeric_or_nonfinite')
    if name in {'data','image','volume'} and (value.size<2 or not np.any(value!=value.flat[0])):raise Rejected('constant_npz_image')
    arrays[name]=value
-  np.savez_compressed(dst,**arrays)
+  with BoundedOutput(dst,limit,min_free) as out:np.savez_compressed(out,**arrays)
 
-def clean_excel(src,dst,subject):
+def clean_excel(src,dst,subject,limit=None,min_free=0):
  with zipfile.ZipFile(src) as z:
   if sum(x.file_size for x in z.infolist())>64*1024**2:raise Rejected('xlsx_size_limit')
  book=load_workbook(src,read_only=True,data_only=False)
@@ -130,54 +139,108 @@ def clean_excel(src,dst,subject):
      values.append(v)
     target.append(values)
   if not out.worksheets:raise Rejected('xlsx_no_visible_sheet')
-  out.save(dst)
+  with BoundedOutput(dst,limit,min_free) as target:out.save(target)
  finally:book.close();out.close()
 
-def clean_png(src,dst):
+def clean_png(src,dst,limit=None,min_free=0):
  with Image.open(src) as image:
   if image.width*image.height>64_000_000 or getattr(image,'n_frames',1)!=1:raise Rejected('png_dimensions')
   if image.format!='PNG' or image.mode not in ('L','RGB','RGBA','I;16'):raise Rejected('png_mode')
   # Preserve numerical pixels/mode; a new image has no inherited text/EXIF/profile.
   pixels=np.asarray(image)
   if pixels.size<2 or not np.any(pixels!=pixels[0,0]):raise Rejected('constant_preview_requires_review')
-  Image.fromarray(pixels).save(dst,format='PNG')
+  with BoundedOutput(dst,limit,min_free) as out:Image.fromarray(pixels).save(out,format='PNG')
 
-def publish(source,review,root,project,key):
- source=Path(source).resolve();root=Path(root);files=review.get('files',[])
- if review.get('policy_version')!=POLICY or not review.get('reviewer') or not 1<=len(files)<=1000:raise Rejected('review_required')
+def publish(source,review,root,project,key,max_output_bytes=20*1024**3,min_free_bytes=24*1024**3,nifti_compresslevel=9):
+ from .source_contract import Authorization
+ source=Path(source).resolve();root=Path(root);authorization=review if isinstance(review,Authorization) else None
+ recovery=authorization is not None and authorization.format_recovery
+ if authorization is not None:files,provenance=authorization.prepare(source,project)
+ else:
+  files=review.get('files',[])
+  if review.get('policy_version')!=POLICY or not review.get('reviewer') or not 1<=len(files)<=1000:raise Rejected('review_required')
  if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',project):raise Rejected('invalid_project')
- export=secrets.token_hex(16);stage=root/'staging'/export;stage.mkdir(parents=True,mode=0o700);artifacts=[];subjects=set()
+ export=secrets.token_hex(16);stage=root/'staging'/export;stage.mkdir(parents=True,mode=0o700);artifacts=[];subjects=set();excluded=[]
  try:
   (stage/'artifacts').mkdir(mode=0o750)
+  native_volumes={};preview_links=[]
   output_bytes=0
   for entry in files:
-   if shutil.disk_usage(root).free<24*1024**3:raise Rejected('publication_capacity_reserve')
+   if shutil.disk_usage(root).free<min_free_bytes:raise Rejected('publication_capacity_reserve')
    src=regular(entry['path'],source);before=src.stat();suffix=next((s for s in EXTENSIONS if src.name.endswith(s)),None)
    if not suffix:raise Rejected('unsupported_file_type')
    sha=digest(src)
    if sha!=entry.get('sha256'):raise Rejected('source_digest_mismatch')
-   if suffix!='.xlsx' and (entry.get('pixel_review',{}).get('status')!='approved' or not entry['pixel_review'].get('evidence')):raise Rejected('pixel_review_required')
-   if suffix!='.xlsx' and (entry.get('quality_review',{}).get('status')!='approved' or not entry['quality_review'].get('evidence')):raise Rejected('quality_review_required')
+   if authorization is None:
+    if suffix!='.xlsx' and (entry.get('pixel_review',{}).get('status')!='approved' or not entry['pixel_review'].get('evidence')):raise Rejected('pixel_review_required')
+    if suffix!='.xlsx' and (entry.get('quality_review',{}).get('status')!='approved' or not entry['quality_review'].get('evidence')):raise Rejected('quality_review_required')
    case=entry.get('case_ref')
    if not isinstance(case,str) or not case or len(case)>256:raise Rejected('case_reference_required')
    subject=hmac.new(key,(project+'\0'+case).encode(),hashlib.sha256).hexdigest()[:32];subjects.add(subject)
    series=entry.get('series_number')
    if series is not None and (not isinstance(series,int) or isinstance(series,bool) or not 0<=series<=1000000):raise Rejected('invalid_series_number')
    artifact=secrets.token_hex(16);path=stage/'artifacts'/(artifact+suffix)
-   if suffix.startswith('.nii'):clean_nifti(src,path)
-   elif suffix=='.npz':clean_npz(src,path)
-   elif suffix=='.png':clean_png(src,path)
-   else:clean_excel(src,path,subject)
+   remaining=max_output_bytes-output_bytes
+   auxiliary=entry.get('mr_auxiliary') if authorization is not None else None
+   rejection=None
+   try:
+    if suffix.startswith('.nii'):clean_nifti(src,path,remaining,min_free_bytes,nifti_compresslevel)
+    elif suffix=='.npz':clean_npz(src,path,remaining,min_free_bytes)
+    elif suffix=='.png':clean_png(src,path,remaining,min_free_bytes)
+    else:clean_excel(src,path,subject,remaining,min_free_bytes)
+   except (UnidentifiedImageError,InvalidFileException,zipfile.BadZipFile,gzip.BadGzipFile,EOFError,struct.error,ValueError) as error:
+    if isinstance(error,OutputLimit):raise
+    code=str(error) if isinstance(error,Rejected) else 'format_decode_rejected'
+    if ((recovery and suffix in {'.nii','.nii.gz','.png'} and code in QC_RECOVERY_FORMAT_REJECTIONS)
+        or (auxiliary is not None and code in MR_AUXILIARY_FORMAT_REJECTIONS)):
+     rejection=code
+    else:
+     if authorization is not None and not isinstance(error,Rejected):raise Rejected('format_decode_rejected') from None
+     raise
    after=src.stat()
    if (before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns) or digest(src)!=sha:raise Rejected('source_changed')
+   if rejection:
+    path.unlink(missing_ok=True)
+    excluded.append({'format':suffix,'source_sha256':sha,'reason':rejection,**(auxiliary or {'role':'UNKNOWN'})})
+    continue
    output_bytes+=path.stat().st_size
-   if output_bytes>20*1024**3:raise Rejected('initial_publication_size_limit')
+   if output_bytes>max_output_bytes:raise Rejected('initial_publication_size_limit')
    os.chmod(path,0o440)
-   artifacts.append({'artifact_id':artifact,'name':subject+'_'+artifact[:8]+suffix,'file':artifact+suffix,'format':suffix,'research_id':subject,'series_number':entry.get('series_number'),'bytes':path.stat().st_size,'sha256':digest(path)})
+   published={'artifact_id':artifact,'name':subject+'_'+artifact[:8]+suffix,'file':artifact+suffix,'format':suffix,'research_id':subject,'series_number':entry.get('series_number'),'bytes':path.stat().st_size,'sha256':digest(path)}
+   if authorization is not None and 'ct_capture' in entry:
+    published['ct_capture']=entry['ct_capture']
+   if auxiliary is not None:
+    published['mr_auxiliary']=auxiliary
+   if authorization is not None and suffix in ('.nii','.nii.gz'):
+    native_volumes.setdefault((subject,sha),[]).append(artifact)
+   if authorization is not None and 'ct_preview' in entry:
+    preview_links.append((published,entry['ct_preview']))
+   artifacts.append(published)
+  for preview,proof in preview_links:
+   sources=native_volumes.get((preview['research_id'],proof['volume_sha256']),[])
+   if len(sources)==1:
+    preview['source_artifact_id']=sources[0]
+    preview['preview_evidence_sha256']=hashlib.sha256(json.dumps(proof,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+  if (excluded or recovery) and not any(a['format'] in ('.nii','.nii.gz') and 'mr_auxiliary' not in a for a in artifacts):
+   raise Rejected('required_mr_volume_missing')
   manifest={'export_id':export,'project_id':project,'version':1,'policy_version':POLICY,'publisher_sha256':digest(Path(__file__)),'case_count':len(subjects),'created_at':int(time.time()),'artifacts':artifacts}
+  if authorization is not None:
+   authorization.assert_current()
+   validation='FORMAT_RECOVERY_QC_ONLY' if recovery else ('FORMAT_REBUILD_WITH_AUXILIARY_EXCLUSIONS' if excluded else 'FORMAT_REBUILD_AND_SHA_PASSED')
+   manifest['authorization']=dict(provenance,validation=validation)
+  if recovery:
+   for artifact in artifacts:artifact['publication_role']='QC_ONLY'
+   manifest['excluded_files']=excluded
+  elif excluded:
+   for artifact in artifacts:
+    artifact['publication_role']='AUXILIARY' if 'mr_auxiliary' in artifact else 'REQUIRED'
+   manifest['excluded_auxiliaries']=excluded
   (stage/'manifest.json').write_text(json.dumps(manifest,sort_keys=True)+'\n');os.chmod(stage/'manifest.json',0o440)
   target=root/'published'/export;target.parent.mkdir(exist_ok=True,mode=0o750)
-  os.chmod(stage,0o750);os.rename(stage,target)
+  os.chmod(stage,0o750)
+  if authorization is not None:authorization.assert_current()
+  os.rename(stage,target)
+  if authorization is not None:authorization.completed(manifest)
   return manifest
  except BaseException:
   quarantine=root/'quarantine';quarantine.mkdir(exist_ok=True,mode=0o700);os.rename(stage,quarantine/export);raise

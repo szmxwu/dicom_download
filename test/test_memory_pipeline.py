@@ -190,12 +190,47 @@ def test_triplane_preview_still_writes_png(tmp_path):
     assert output and (tmp_path / 'synthetic_preview.png').is_file()
 
 
+def test_large_npz_qc_streams_same_sample_and_middle_slice(tmp_path, monkeypatch):
+    path = tmp_path / 'large.npz'
+    data = np.arange(80 * 90 * 60, dtype=np.int16).reshape(80, 90, 60)
+    np.savez_compressed(path, data=data)
+
+    def forbidden_full_volume():
+        raise AssertionError('streamed NPZ QC loaded the full volume')
+
+    monkeypatch.setattr(qc, '_load_npz_array', forbidden_full_volume)
+    streamed = qc.assess_converted_file_quality(str(path), 'CT', auto_fix=False)
+    legacy = qc.assess_image_quality_from_array(data, 'CT')
+
+    assert not streamed.metrics.get('error')
+    assert streamed.reasons == legacy.reasons
+    assert streamed.metrics == legacy.metrics
+
+
+def test_large_nifti_qc_streams_nonfinite_values_exactly(tmp_path):
+    path = tmp_path / 'nonfinite.nii.gz'
+    data = np.arange(80 * 90 * 60, dtype=np.float32).reshape(80, 90, 60)
+    data[::3] = np.nan
+    data[1::7] = np.inf
+    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+
+    streamed = qc.assess_converted_file_quality(str(path), 'MR', auto_fix=False)
+    legacy = qc.assess_image_quality_from_array(data, 'MR')
+
+    assert not streamed.metrics.get('error')
+    assert streamed.reasons == legacy.reasons
+    assert streamed.metrics == legacy.metrics
+
+
 @pytest.fixture
 def reset_memory_gate(monkeypatch):
     monkeypatch.setattr(memory, '_heavy_slots', threading.BoundedSemaphore(2))
     monkeypatch.setattr(memory, '_heavy_active', 0)
+    monkeypatch.setattr(memory, '_heavy_reserved_gb', 0.0)
     monkeypatch.setattr(memory, '_last_pressure_log', 0.0)
     monkeypatch.setattr(memory, '_PRESSURE_RETRY_SEC', 0.01)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: None)
+    monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: None)
 
 
 def test_memory_gate_releases_slot_after_exception(reset_memory_gate, monkeypatch):
@@ -230,22 +265,139 @@ def test_memory_gate_enforces_configured_worker_limit(reset_memory_gate, monkeyp
     assert memory._heavy_active == 0
 
 
-def test_low_memory_allows_one_worker_but_defers_the_second(reset_memory_gate, monkeypatch):
-    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 0.25)
+def test_low_memory_defers_second_and_recovers(reset_memory_gate, monkeypatch):
+    available = {'value': 100.0}
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: available['value'])
     entered = threading.Event()
-    finished = threading.Event()
 
     def second_worker():
-        with memory.heavy_processing_slot():
+        with memory.heavy_processing_slot(estimated_gb=1.0):
             entered.set()
-        finished.set()
 
-    with memory.heavy_processing_slot():
-        worker = threading.Thread(target=second_worker)
+    with memory.heavy_processing_slot(estimated_gb=1.0):
+        available['value'] = 2.5
+        worker = threading.Thread(target=second_worker, daemon=True)
         worker.start()
         time.sleep(0.05)
         assert not entered.is_set()
-    worker.join(2)
+        available['value'] = 100.0
+        worker.join(2)
 
-    assert entered.is_set() and finished.is_set()
+    assert entered.is_set() and not worker.is_alive()
     assert memory._heavy_active == 0
+    assert memory._heavy_reserved_gb == 0
+
+
+def test_cgroup_uses_tightest_ancestor_headroom(tmp_path):
+    group = tmp_path / 'parent' / 'web.service'
+    group.mkdir(parents=True)
+    gib = 1024**3
+    for folder, used, high, maximum in (
+        (group, 3, 10, 12),
+        (group.parent, 9, 'max', 10),
+    ):
+        for key, value in {'memory.current': used, 'memory.high': high, 'memory.max': maximum}.items():
+            (folder / key).write_text(str(value if value == 'max' else value*gib))
+    assert memory._cgroup_headroom_gb(tmp_path, '/parent/web.service') == 1
+    assert memory._cgroup_headroom_gb(tmp_path, '/parent/../../escape') is None
+
+
+def test_group_pressure_waits_for_recovery_instead_of_failing_series(reset_memory_gate, monkeypatch):
+    headroom = {'value': 0.25}
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 12.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: headroom['value'])
+    entered = threading.Event()
+
+    def worker():
+        with memory.heavy_processing_slot():
+            entered.set()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    assert not entered.is_set()
+    headroom['value'] = 4.0
+    thread.join(2)
+    assert entered.is_set() and not thread.is_alive()
+    assert memory._heavy_reserved_gb == 0
+
+
+def test_memory_wait_is_cancellable_and_releases_worker(reset_memory_gate, monkeypatch):
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 12.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 0.25)
+    cancelled = threading.Event()
+    raised = threading.Event()
+
+    def worker():
+        try:
+            with memory.heavy_processing_slot(cancel_check=cancelled.is_set):
+                pass
+        except InterruptedError:
+            raised.set()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    cancelled.set()
+    thread.join(2)
+    assert raised.is_set() and not thread.is_alive()
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 4.0)
+    with memory.heavy_processing_slot():
+        assert memory._heavy_active == 1
+    assert memory._heavy_reserved_gb == 0
+
+
+def test_memory_wait_yields_eventlet_hub_and_cancels(reset_memory_gate, monkeypatch):
+    eventlet = pytest.importorskip('eventlet')
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 12.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 0.25)
+    cancelled = threading.Event()
+    beats = []
+
+    def heartbeat():
+        while True:
+            beats.append(1)
+            eventlet.sleep(0.005)
+
+    def waiting():
+        with memory.heavy_processing_slot(cancel_check=cancelled.is_set):
+            pass
+
+    heart = eventlet.spawn(heartbeat)
+    worker = eventlet.spawn(waiting)
+    try:
+        with eventlet.Timeout(2):
+            eventlet.sleep(0.05)
+            cancelled.set()
+            with pytest.raises(InterruptedError):
+                worker.wait()
+        assert len(beats) >= 3
+    finally:
+        heart.kill()
+
+
+def test_weighted_reservation_blocks_second_large_operation(reset_memory_gate, monkeypatch):
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 100.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 10.0)
+    entered = threading.Event()
+
+    def second_worker():
+        with memory.heavy_processing_slot(estimated_gb=3.0):
+            entered.set()
+
+    with memory.heavy_processing_slot(estimated_gb=6.0):
+        assert memory._heavy_reserved_gb == 6.0
+        thread = threading.Thread(target=second_worker, daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        assert not entered.is_set()
+    thread.join(2)
+    assert entered.is_set() and not thread.is_alive()
+    assert memory._heavy_reserved_gb == 0
+
+
+def test_impossible_single_estimate_fails_before_wait(reset_memory_gate, monkeypatch):
+    monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: 4.0)
+    with pytest.raises(MemoryError, match='exceeds service limit'):
+        with memory.heavy_processing_slot(estimated_gb=3.0):
+            pytest.fail('impossible memory reservation was admitted')

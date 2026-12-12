@@ -23,7 +23,8 @@ import warnings
 from time import time
 from .mr_semantics import (parse_multivalue, fat_attributes, water_fat_component,
                            contrast_attributes, is_stir_candidate, field_thresholds,
-                           acquisition_time, text_value, number, v2_record, build_semantics)
+                           acquisition_time, text_value, number, v2_record, build_semantics,
+                           philips_dual_ffe_phase)
 # 忽略Pandas在进行apply操作时可能产生的性能警告
 warnings.simplefilter(action='ignore', category=pd.errors.PerformanceWarning)
 
@@ -123,7 +124,7 @@ def detect_fat_suppression(row, cfg: dict):
     """
     兼容布尔视图：名义脂肪去除为真时返回 True，未知/冲突返回 False。
 
-    技术意图与水脂成分分别判断；真实压脂效果必须由图像质控验证。
+    FS 支持名义压脂，具体脉冲方法由独立证据判定。真实压脂效果由图像质控验证。
 
     Args:
         row (pd.Series): DataFrame的一行数据。
@@ -134,6 +135,20 @@ def detect_fat_suppression(row, cfg: dict):
     nominal = fat_attributes(row, cfg)['nominal_fat_signal_removed']
     # Compatibility bool only; UNKNOWN/CONFLICT remain explicit in V2.
     return nominal['value'] is True
+
+
+def protocol_review_reason(row, cfg: dict) -> str:
+    """Flag atypical combinations against the local routine protocol."""
+    policy = cfg.get("classification", {}).get("knee_t2_fs_review", {})
+    if text_value(row.get("BodyPartExamined")).upper() not in policy.get("body_parts", ()):
+        return ""
+    if row.get("refinedImageType") != "ORIGINAL" or text_value(row.get("isFatSuppressed")).lower() != "true":
+        return ""
+    sequence = text_value(row.get("sequenceClass"))
+    if any(sequence == label or sequence.startswith(label + "_") for label in policy.get("sequence_classes", ())):
+        return "knee_t2_fs_atypical"
+    return ""
+
 
 # ==============================================================================
 # Part 1b: 行级过滤 (Row-level Filtering)
@@ -348,7 +363,7 @@ def get_subtype_suffix(row, cfg: dict):
         str: 标准化的亚型后缀 (如 '_WATER', '_FAT')，如果没有找到则返回空字符串。
     """
     desc = ' '.join(text_value(row.get(k)) for k in ('ProtocolName', 'protocolName_lower', 'SeriesDescription')).lower()
-    component = water_fat_component(row)
+    component = water_fat_component(row, cfg)
     suffix = {'WATER_ONLY': '_WATER', 'FAT_ONLY': '_FAT',
               'IN_PHASE': '_INPHASE', 'OPPOSED_PHASE': '_OUTPHASE'}.get(component['value'])
     if suffix:
@@ -370,6 +385,35 @@ def get_subtype_suffix(row, cfg: dict):
 
     # --- 如果未找到任何亚型关键词，返回空字符串 ---
     return ''
+
+
+def is_multiva_btfe_cor(row, cfg):
+    """Recognize the verified balanced coronal Philips protocol from its raw fingerprint."""
+    policy = cfg.get('classification', {}).get('philips_multiva_btfe')
+    if not policy:
+        return False
+    protocol = ' '.join(text_value(row.get('ProtocolName')).casefold().split())
+    if protocol not in policy['protocols']:
+        return False
+    steady_state = row.get('SteadyStatePulseSequence')
+    if isinstance(steady_state, str) and steady_state.strip().upper() not in {'', 'FREE_PRECESSION'}:
+        return False
+    if (protocol != ' '.join(text_value(row.get('SeriesDescription')).casefold().split())
+            or text_value(row.get('Manufacturer')).casefold() != 'philips'
+            or text_value(row.get('ManufacturerModelName')).casefold() != 'multiva'
+            or number(row.get('MagneticFieldStrength')) != 1.5
+            or text_value(row.get('MRAcquisitionType')).upper() != '2D'
+            or parse_multivalue(row.get('ScanningSequence')) != ['GR']
+            or parse_multivalue(row.get('SequenceVariant')) != ['SK']
+            or parse_multivalue(row.get('ImageType')) != ['ORIGINAL', 'PRIMARY', 'M_FFE', 'M', 'FFE']
+            or number(row.get('FlipAngle')) != 90
+            or text_value(row.get('mr_heterogeneous')).casefold() == 'true'
+            or text_value(row.get('mr_index_status')).casefold() in {'failed', 'incomplete'}):
+        return False
+    tr, te = number(row.get('RepetitionTime')), number(row.get('EchoTime'))
+    low, high = policy['tr_ms']
+    return (tr is not None and te is not None and low <= tr <= high
+            and abs(tr - 2 * te) <= policy['tr_minus_twice_te_tolerance_ms'])
 
 
 def classify_sequence(row, cfg: dict):
@@ -438,7 +482,7 @@ def classify_sequence(row, cfg: dict):
         base_class = 'T1_MAP'
     elif _check_keywords('T2_MAP', ['t2_map', 't2map']):
         base_class = 'T2_MAP'
-    elif _check_keywords('ADC', ['adc']):
+    elif 'ADC' in parse_multivalue(row.get('ImageType')) or _check_keywords('ADC', ['adc']):
         base_class = 'ADC'
     elif _check_keywords('FA_MAP', ['fa_map']):
         base_class = 'FA_MAP'
@@ -463,6 +507,8 @@ def classify_sequence(row, cfg: dict):
         base_class = 'MIP'
     elif _check_keywords('MRCP', ['mrcp', 'cholangio', 'biliary']):
         base_class = 'MRCP'
+    elif is_multiva_btfe_cor(row, cfg):
+        base_class = 'GRE_STEADY_STATE'
 
     # Vendor MRCP source volumes are often named only as heavy-T2 SPACE/SPC
     # (e.g. t2_spc_rst_cor_p4_320_iso) without MRCP keywords in the name.
@@ -498,7 +544,19 @@ def classify_sequence(row, cfg: dict):
         if matches:
             base_class = str(mrcp_cfg.get('class', 'MRCP'))
 
-    # Structured acquisition attributes precede parameter/name inference.
+    # Long-TI T2 dark-fluid protocols can omit IR from ScanningSequence.
+    if base_class == 'UNKNOWN':
+        dark_fluid_token = classification_cfg.get('fallback', {}).get(
+            'tse_dark_fluid_to_flair', 'tse_dark_fluid'
+        )
+        normalized_name = re.sub(r'[\s_-]+', '_', combined_name)
+        dark_fluid_token = re.sub(r'[\s_-]+', '_', str(dark_fluid_token).lower())
+        if (dark_fluid_token and dark_fluid_token in normalized_name
+                and pd.notnull(ti) and ti >= safe_to_numeric(P.get('flair_ti_min'))
+                and pd.notnull(te) and te > safe_to_numeric(P.get('t2_te_min'))):
+            base_class = 'T2_FLAIR'
+
+    # Structured acquisition attributes precede general parameter/name inference.
     if base_class == 'UNKNOWN':
         attrs = build_semantics(row, cfg)
         weight, family = attrs['contrast_weighting'], attrs['pulse_family']
@@ -648,6 +706,8 @@ def classify_sequence(row, cfg: dict):
 
     # --- 4. 后处理：附加属性后缀 ---
     if base_class != 'UNKNOWN':
+        if base_class == 'T1_GRE_STEADY_STATE' and philips_dual_ffe_phase(row, cfg):
+            base_class = 'T1_GRE'
         # 附加Dixon等多输出序列的亚型后缀
         final_class = base_class + get_subtype_suffix(row, cfg)
 
@@ -660,6 +720,55 @@ def classify_sequence(row, cfg: dict):
 
         return final_class
     return 'UNKNOWN'
+
+
+def philips_multiva_diffusion_outputs(df, cfg):
+    """Identify the verified s0/s50/s800 protocol from complete, matched studies."""
+    policy = cfg.get('classification', {}).get('philips_multiva_diffusion_triplet')
+    if not policy or 'ManufacturerModelName' not in df:
+        return []
+    b_values = policy['protocol_b_values']
+    candidates = df[df['protocolName_lower'].isin(b_values)
+                    & df['ManufacturerModelName'].str.strip().str.casefold().eq('multiva')]
+    if candidates.empty:
+        return []
+    fingerprint_numbers = ('RepetitionTime', 'EchoTime', 'EchoTrainLength', 'FlipAngle',
+                           'SliceThickness', 'SpacingBetweenSlices', 'TotalFilesInSeries')
+    fingerprint_vectors = ('PixelSpacing', 'ImageOrientationPatient', 'ImagePositionPatient')
+    groups = {}
+    for index, row in candidates.iterrows():
+        name = row['protocolName_lower']
+        study = text_value(row.get('StudyInstanceUID'))
+        series = text_value(row.get('SeriesInstanceUID'))
+        explicit_b = number(row.get('b_value'))
+        if (row.get('sequenceClass') not in {'UNKNOWN', 'DWI'} or not study or not series
+                or text_value(row.get('Manufacturer')).casefold() != 'philips'
+                or name != text_value(row.get('SeriesDescription')).casefold()
+                or text_value(row.get('MRAcquisitionType')).upper() != '2D'
+                or number(row.get('MagneticFieldStrength')) != policy['field_strength_t']
+                or number(row.get('EchoTime')) != policy['echo_time_ms']
+                or number(row.get('EchoTrainLength')) not in policy['echo_train_lengths']
+                or parse_multivalue(row.get('ScanningSequence')) != ['SE']
+                or parse_multivalue(row.get('SequenceVariant')) != ['SK']
+                or parse_multivalue(row.get('ScanOptions')) != ['FS']
+                or parse_multivalue(row.get('ImageType')) != ['ORIGINAL', 'PRIMARY', 'M_SE', 'M', 'SE']
+                or number(row.get('InversionTime')) not in {None, 0}
+                or text_value(row.get('InversionRecovery')).upper() == 'YES'
+                or text_value(row.get('mr_heterogeneous')).lower() == 'true'
+                or text_value(row.get('mr_index_status')).lower() in {'incomplete', 'failed'}
+                or (explicit_b is not None and explicit_b != b_values[name])):
+            continue
+        scalars = tuple(number(row.get(field)) for field in fingerprint_numbers)
+        vectors = tuple(tuple(number(value) for value in parse_multivalue(row.get(field)))
+                        for field in fingerprint_vectors)
+        if (None in scalars or tuple(map(len, vectors)) != (2, 6, 3)
+                or any(None in vector for vector in vectors)):
+            continue
+        groups.setdefault((study, scalars, vectors), []).append((index, name, series))
+    return [index for group in groups.values()
+            if {name for _, name, _ in group} == set(b_values)
+            and len(group) == len({series for _, _, series in group}) == len(b_values)
+            for index, _, _ in group]
 
 
 def extract_hardware_features(df, cfg: dict, progress_callback=None):
@@ -785,7 +894,7 @@ def analyze_dynamic_series(df, cfg: dict, progress_callback=None):
             if any(v is None for v in params):
                 continue
             fp.extend(round(v, 1) for v in params)
-            fp.extend((text_value(row.get('MRAcquisitionType')), water_fat_component(row)['value']))
+            fp.extend((text_value(row.get('MRAcquisitionType')), water_fat_component(row, cfg)['value']))
             fingerprints.setdefault(tuple(fp), []).append((idx, uid))
     group_id = 1
     for fp, members in fingerprints.items():
@@ -848,6 +957,7 @@ def process_mri_dataframe(df, cfg: Optional[Dict] = None, config_path: Optional[
     df_copy = df.copy()
     if df_copy.empty:
         df_copy['mr_semantics_v2'] = pd.Series(index=df_copy.index, dtype=str)
+        df_copy['protocolReviewReason'] = pd.Series(index=df_copy.index, dtype=str)
         return df_copy
 
     # Stage 0: 排除空元数据、ExamCard 等非诊断行
@@ -879,6 +989,8 @@ def process_mri_dataframe(df, cfg: Optional[Dict] = None, config_path: Optional[
     not_excluded = df_hardware_featured['sequenceClass'] != 'EXCLUDED'
     df_classified = df_hardware_featured[not_excluded].apply(lambda r: classify_sequence(r, cfg), axis=1)
     df_hardware_featured.loc[not_excluded, 'sequenceClass'] = df_classified
+    diffusion_outputs = philips_multiva_diffusion_outputs(df_hardware_featured, cfg)
+    df_hardware_featured.loc[diffusion_outputs, 'sequenceClass'] = 'DWI'
 
     # Stage 3c: 计算 sequenceFamily
     if progress_callback:
@@ -887,6 +999,8 @@ def process_mri_dataframe(df, cfg: Optional[Dict] = None, config_path: Optional[
         print("Stage 3c: computing sequenceFamily...")
     df_hardware_featured['sequenceFamily'] = df_hardware_featured['sequenceClass'].apply(
         lambda sc: _get_sequence_family(sc, cfg))
+    df_hardware_featured['protocolReviewReason'] = df_hardware_featured.apply(
+        lambda row: protocol_review_reason(row, cfg), axis=1)
 
     # Stage 4: dynamic contrast analysis
     df_dynamic = analyze_dynamic_series(df_hardware_featured, cfg, progress_callback=progress_callback)
@@ -905,7 +1019,7 @@ def process_mri_dataframe(df, cfg: Optional[Dict] = None, config_path: Optional[
 def build_v2_dataframe(cleaned_df):
     """Parallel view with independently maskable attributes and compact JSON evidence."""
     identifiers = ['StudyInstanceUID', 'SeriesInstanceUID', 'SeriesFolder', 'SampleFileName',
-                   'FileName', 'sequenceClass', 'sequenceFamily', 'temporal_group',
+                   'FileName', 'sequenceClass', 'sequenceFamily', 'protocolReviewReason', 'temporal_group',
                    'temporal_index', 'temporal_relation_status', 'temporal_evidence',
                    'mr_metadata_scope', 'mr_index_status', 'echo_times', 'b_values',
                    'mr_heterogeneous', 'mr_frame_index_file', 'mr_output_volume_mapping_status']

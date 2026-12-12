@@ -189,6 +189,43 @@ def test_affine_only_rebuild_does_not_quantize_fractional_hu(tmp_path):
     np.testing.assert_array_equal(np.asanyarray(nib.load(dest).dataobj),values)
 
 
+@pytest.mark.parametrize('axis',[None,0,1,2])
+@pytest.mark.parametrize('suffix',['.nii','.nii.gz'])
+def test_streamed_repair_preserves_scaled_hu_affine_and_forms(tmp_path,monkeypatch,axis,suffix):
+    raw=np.arange(16*24*7,dtype=np.int16).reshape(16,24,7)
+    image=nib.Nifti1Image(raw,np.eye(4));image.header.set_slope_inter(.5,-1000)
+    source=tmp_path/'source.nii.gz';nib.save(image,source);loaded=nib.load(source)
+    values=np.asanyarray(loaded.dataobj)
+    expected=values.max()+values.min()-values
+    affine=np.diag([.8,1.2,.45,1.])
+    if axis is not None:
+        expected=np.flip(expected,axis=axis)
+        affine=convert._flipped_affine(affine,raw.shape,axis)
+    dest=tmp_path/('fixed'+suffix)
+    with monkeypatch.context() as restricted:
+        def disallow_full_proxy(*args,**kwargs):
+            raise AssertionError('unexpected full-volume allocation')
+        restricted.setattr(nib.arrayproxy.ArrayProxy,'__array__',disallow_full_proxy)
+        convert._write_orientation_image(loaded,affine,{'flip_axis':axis,'fixes':['grayscale_inversion']},dest)
+    result=nib.load(dest)
+    np.testing.assert_array_equal(np.asanyarray(result.dataobj),expected)
+    np.testing.assert_allclose(result.get_qform(),affine,atol=1e-5)
+    np.testing.assert_allclose(result.get_sform(),affine,atol=1e-5)
+
+
+def test_geometry_plan_uses_proxy_planes_for_all_candidate_layouts(tmp_path,monkeypatch):
+    records=datasets(16);truth,ordered=convert.build_dicom_truth_affine(records)
+    raw=np.stack([d.pixel_array for d in ordered],axis=2)
+    image=nib.Nifti1Image(raw,truth)
+    path=tmp_path/'input.nii.gz';nib.save(image,path)
+    def disallow_full_proxy(*args,**kwargs):
+        raise AssertionError('unexpected full-volume allocation')
+    monkeypatch.setattr(nib.arrayproxy.ArrayProxy,'__array__',disallow_full_proxy)
+    new_affine, plan=convert._orientation_plan(nib.load(path),records)
+    assert plan['probe_corr']>.999 and plan['action'] in {'ok','orientation_mirror_corrected'}
+    assert new_affine.shape==(4,4)
+
+
 @pytest.mark.parametrize('organize',[False,True])
 def test_success_does_not_require_optional_metadata(tmp_path,organize):
     from types import SimpleNamespace

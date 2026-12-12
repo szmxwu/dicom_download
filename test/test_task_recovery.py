@@ -6,7 +6,7 @@ import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, mock_open
 
 import pytest
 
@@ -23,6 +23,21 @@ def load_app_function(name, namespace):
     )
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(APP_SOURCE), 'exec'), namespace)
     return namespace[name]
+
+
+def test_linux_monitor_cpu_times_do_not_double_count_guest():
+    proc_stat = mock_open(read_data='cpu 72 9 26 100 20 3 1 2 5 4\ncpu0 1 1 1 1\n')
+    read = load_app_function('_linux_cpu_counters', {'open': proc_stat})
+    assert read() == (233, 120)
+
+
+@pytest.mark.parametrize(('after', 'expect'), [((1100, 970), 30.0), ((1100, 1000), 0.0), ((1000, 900), None)])
+def test_linux_monitor_uses_cpu_deltas_including_zero(after, expect):
+    namespace = {'sys': SimpleNamespace(platform='linux'), 'time': SimpleNamespace(sleep=Mock()),
+                 '_linux_cpu_counters': Mock(side_effect=[(1000, 900), after])}
+    sample = load_app_function('_linux_cpu_percent', namespace)
+    assert sample() == expect
+    namespace['time'].sleep.assert_called_once_with(0.1)
 
 
 def cache_key(_results, accession, options):

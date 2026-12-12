@@ -1,3 +1,7 @@
+> Historical MR-debugging record. For H217 maintenance use [the project-only workflow](H217_MIGRATION_AND_PROJECT_OPS_20261112.md). The old general SSH/git-pull/pkill/raw-log steps below are not H217 procedures; AGENTS.md D20 remains authoritative.
+
+2026-11-12 当前193使用dicom-app普通服务身份，旧wmx手工启动方式已退役。日常恢复优先使用固定接口，见[自主恢复与隔离](H217_DOWNLOAD_AUTORECOVERY_AND_H193_ISOLATION_20261112.md)。
+
 # MR Metadata 空值问题排查 - 部署说明
 
 ## 已推送的日志增强代码

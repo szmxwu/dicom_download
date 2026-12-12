@@ -70,10 +70,15 @@ METADATA_TIMEOUT_SEC=1800
 转换、预览生成和元数据 QC 在所有任务之间共享一个全局重处理闸门，限制叠加的内存峰值，同时不停止 PACS 接收；现有待处理序列队列继续提供生产者背压。
 
 ```ini
+# Web 任务并发数（默认 3；内存故障恢复期建议 1）
+MAX_CONCURRENT_TASKS=3
 # 全系统同时执行的转换/预览/元数据QC单元数（默认 2）
 HEAVY_PROCESSING_MAX_WORKERS=2
-# 可用内存低于该值时，暂缓新增重处理（单位 GiB，默认 2.0）
+# 准入重处理后需要保留的可用内存（单位 GiB，默认 2.0）
 MEMORY_MIN_AVAILABLE_GB=2.0
+# 无法估算时的峰值与转换体素工作字节（默认 2.0 GiB / 12）
+MEMORY_DEFAULT_ESTIMATE_GB=2.0
+MEMORY_BYTES_PER_VOXEL=12
 # 磁盘空闲低于40GiB暂停PACS下载，恢复到60GiB时继续
 DOWNLOAD_LOW_WATERMARK_GB=40
 DOWNLOAD_HIGH_WATERMARK_GB=60
@@ -85,7 +90,7 @@ CACHE_MAX_GB=180
 CACHE_MIN_FREE_GB=60
 ```
 
-即使低于阈值，也始终允许一个重处理单元继续工作，避免共享服务器长期低内存导致流水线饿死。未安装 `psutil` 时，Linux 会读取 `/proc/meminfo`；其他平台若没有 `psutil`，则仅限制重处理并发数。`NUM_CONVERTERS` 仍表示单任务内的转换线程数。
+重处理同时受并发数和估算内存约束。无需读取像素即可根据 DICOM/NIfTI/NPZ 头按体素估算峰值，后续准入会扣除已预留内存。内存不足时记录日志并等待，可响应任务取消，不再因固定超时把单个序列判为失败。未安装 `psutil` 时，Linux 会读取 `/proc/meminfo`；其他平台若没有 `psutil`，则仅应用 worker 和 cgroup 限制。`NUM_CONVERTERS` 仍表示单任务内的转换线程数。
 
 **客户端断线恢复**：客户端断连不会取消服务端任务。使用相同 AccessionNumber 和 options 重新提交时，若任务仍在运行，会复用原任务（`status='existing'`、`reused=True`），避免重复下载；任务完成后，相同请求直接从磁盘缓存读取。ZIP 下载中断不会使缓存失效。
 

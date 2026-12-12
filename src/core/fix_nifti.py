@@ -9,6 +9,7 @@ NIfTI 文件自动修复模块
 修复后的文件会覆盖原文件，并在 QC 报告中标记修复状态。
 """
 
+import gzip
 import os
 import logging
 import tempfile
@@ -104,122 +105,128 @@ def _fix_photometric_data(data: np.ndarray) -> np.ndarray:
     return data_max - (data - data_min)
 
 
+def _iter_nifti_blocks(img, chunk_values=1_000_000):
+    shape = tuple(img.shape)
+    per_plane = max(1, int(np.prod(shape[1:])))
+    plane_step = max(1, chunk_values // per_plane)
+    for start in range(0, shape[0], plane_step):
+        yield start, start + plane_step, np.asanyarray(img.dataobj[start:start + plane_step])
+
+
+def _nifti_scaled_range(img):
+    minimum, maximum = np.inf, -np.inf
+    for _, _, block in _iter_nifti_blocks(img):
+        block_min, block_max = block.min(), block.max()
+        if np.isnan(block_min) or np.isnan(block_max):
+            return np.nan, np.nan
+        minimum = min(minimum, block_min)
+        maximum = max(maximum, block_max)
+    return minimum, maximum
+
+
+def _write_streamed_nifti(img, output_path, fix_orientation=False, fix_photometric=False):
+    """Write float32 NIfTI through a disk memmap and streaming gzip."""
+    temp_dir = os.path.dirname(os.path.abspath(output_path))
+    raw_fd, raw_path = tempfile.mkstemp(suffix='.float32', dir=temp_dir)
+    os.close(raw_fd)
+    volume = None
+    uncompressed_path = None
+    try:
+        volume = np.memmap(raw_path, mode='w+', dtype=np.float32, shape=img.shape, order='F')
+        data_min = data_max = None
+        if fix_photometric:
+            data_min, data_max = _nifti_scaled_range(img)
+        for start, stop, block in _iter_nifti_blocks(img):
+            if fix_orientation:
+                block = _fix_orientation_data(block)
+            if fix_photometric:
+                block = data_max - (block - data_min)
+            volume[start:stop] = np.asarray(block, dtype=np.float32)
+        volume.flush()
+
+        fixed_img = nib.Nifti1Image(volume, img.affine.copy(), img.header.copy())
+        if output_path.lower().endswith('.nii.gz'):
+            fd, uncompressed_path = tempfile.mkstemp(suffix='.nii', dir=temp_dir)
+            os.close(fd)
+            nib.save(fixed_img, uncompressed_path)
+            with open(uncompressed_path, 'rb') as source, gzip.open(output_path, 'wb') as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+        else:
+            nib.save(fixed_img, output_path)
+    finally:
+        if volume is not None:
+            volume._mmap.close()
+        for path in (raw_path, uncompressed_path):
+            if path and os.path.exists(path):
+                os.unlink(path)
+
+
 def fix_nifti_file(
     filepath: str,
     fix_orientation: bool = False,
     fix_photometric: bool = False,
     backup: bool = False,
-    debug: bool = False,  # 调试模式：保存 .original 和 .fixed 对比文件
-    img: Optional[nib.Nifti1Image] = None  # 可选：传入已加载的 NIfTI 图像，避免重复 nib.load()
+    debug: bool = False,
+    img: Optional[nib.Nifti1Image] = None
 ) -> NiftiFixResult:
-    """
-    修复单个 NIfTI 文件
-    
-    参数:
-        filepath: NIfTI 文件路径
-        fix_orientation: 是否修复方向错误
-        fix_photometric: 是否修复灰度反相
-        backup: 是否备份原文件（添加 .backup 后缀）
-        debug: 是否开启调试模式（保存 .original.nii.gz 和 .fixed.nii.gz 供对比）
-        
-    返回:
-        NiftiFixResult: 修复结果
-    """
+    """修复单个 NIfTI 文件；像素按块处理，文件权限与结果字段保持不变。"""
     temp_path = None
     try:
-        # 加载原始文件（如果调用者已提供 img，则复用，避免重复 nib.load()）
         if img is None:
             img = nib.load(filepath)
-        original_data = img.get_fdata().copy()  # 复制数据，避免文件句柄问题
-        original_shape = original_data.shape
-        affine = img.affine.copy()
-        header = img.header.copy()
-        
-        # 调试模式：保存原始文件副本（修复前）
+        original_shape = tuple(img.shape)
+        fixes_applied = []
+
         if debug and (fix_orientation or fix_photometric):
             original_save_path = filepath.replace('.nii.gz', '.original.nii.gz')
             if not os.path.exists(original_save_path):
-                original_img = nib.Nifti1Image(original_data.astype(np.float32), affine, header)
-                nib.save(original_img, original_save_path)
+                _write_streamed_nifti(img, original_save_path)
                 print(f"  [Debug] Saved original file: {os.path.basename(original_save_path)}")
-        
-        # 直接在 numpy 数组上修复，避免修复函数内部重复 get_fdata()。
-        # 原本流程：get_fdata() → 创建 NIfTI → 修复函数 get_fdata() → 创建 NIfTI → 再 get_fdata()
-        # 优化后：get_fdata() 一次 → 直接修改数组 → 创建最终 NIfTI。
-        fixed_data = original_data
-        fixes_applied = []
-        
-        # 应用方向修复
+
         if fix_orientation:
             logger.info("  [Fix NIfTI] Fixing orientation error for %s", os.path.basename(filepath))
-            fixed_data = _fix_orientation_data(fixed_data)
             fixes_applied.append('orientation_flip_x')
-        
-        # 应用灰度修复
         if fix_photometric:
             logger.info("  [Fix NIfTI] Fixing photometric inversion for %s", os.path.basename(filepath))
-            fixed_data = _fix_photometric_data(fixed_data)
             fixes_applied.append('photometric_inversion')
-        
-        fixed_img = nib.Nifti1Image(fixed_data.astype(np.float32), affine, header)
-        fixed_shape = fixed_data.shape
-        
-        # 调试模式：保存修复后的文件副本（不覆盖原文件，单独保存供对比）
+
         if debug and (fix_orientation or fix_photometric):
             fixed_save_path = filepath.replace('.nii.gz', '.fixed.nii.gz')
-            nib.save(fixed_img, fixed_save_path)
+            _write_streamed_nifti(img, fixed_save_path, fix_orientation, fix_photometric)
             print(f"  [Debug] Saved fixed file: {os.path.basename(fixed_save_path)}")
-        
-        # 保存修复后的文件（使用临时文件+重命名，避免覆盖问题）
-        temp_dir = os.path.dirname(filepath)
+
+        temp_dir = os.path.dirname(os.path.abspath(filepath))
         fd, temp_path = tempfile.mkstemp(suffix='.nii.gz', dir=temp_dir)
+        os.close(fd)
         try:
-            os.close(fd)  # Close the file descriptor
-            nib.save(fixed_img, temp_path)
-            
-            # Verify the temp file was created successfully
+            _write_streamed_nifti(img, temp_path, fix_orientation, fix_photometric)
             if not os.path.exists(temp_path):
                 raise IOError(f"Temp file {temp_path} was not created")
-            
-            # Get original file stats
             original_stat = os.stat(filepath)
-            
-            # Replace original file with temp file
             shutil.move(temp_path, filepath)
-            
-            # Restore original file permissions
             os.chmod(filepath, original_stat.st_mode)
-            
             logger.info(
                 "  [Fix NIfTI] Fixed %s: %s",
                 os.path.basename(filepath),
                 ', '.join(fixes_applied) if fixes_applied else 'no changes'
             )
             print("✅ NIFTI file fixed:fix_orientation=%s, fix_photometric=%s" % (fix_orientation, fix_photometric))
-        except Exception as e:
-            raise e
         finally:
-            # Clean up temp file if it exists (in case of exception)
             if temp_path and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except:
-                    pass
-        
+                os.unlink(temp_path)
+
         return NiftiFixResult(
             success=True,
             fixes_applied=fixes_applied,
             original_shape=original_shape,
-            fixed_shape=fixed_shape
+            fixed_shape=original_shape
         )
-        
     except Exception as e:
         logger.error("  [Fix NIfTI] Failed to fix %s: %s", filepath, e)
-        # Clean up temp file if it exists
         if temp_path and os.path.exists(temp_path):
             try:
                 os.unlink(temp_path)
-            except:
+            except OSError:
                 pass
         return NiftiFixResult(
             success=False,

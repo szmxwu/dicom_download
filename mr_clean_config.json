@@ -82,6 +82,28 @@
     }
   },
   "classification": {
+    "philips_multiva_btfe": {
+      "protocols": ["btfe cor", "ebtfe cor"],
+      "tr_ms": [4.0, 5.0],
+      "tr_minus_twice_te_tolerance_ms": 0.005
+    },
+    "philips_multiva_diffusion_triplet": {
+      "protocol_b_values": {"s0": 0, "s50": 50, "s800": 800},
+      "field_strength_t": 1.5,
+      "echo_time_ms": 70,
+      "echo_train_lengths": [43, 49]
+    },
+    "philips_dual_ffe_bh": {
+      "models": ["multiva"],
+      "field_strength_t": 1.5,
+      "echo_ms": {"OPPOSED_PHASE": 2.3, "IN_PHASE": 4.6},
+      "echo_tolerance_ms": 0.03,
+      "repetition_ms": [100, 185]
+    },
+    "knee_t2_fs_review": {
+      "body_parts": ["KNEE", "膝关节"],
+      "sequence_classes": ["T2_TSE", "T2_SE", "T2_NAME_BASED"]
+    },
     "ruleA": {
       "LOCALIZER": {
         "protocol_keywords": ["localizer", "survey", "scout", "loc"],
@@ -223,6 +245,7 @@
   },
   "sequence_family_suffix_fallback": ["_MC", "_WATER", "_FAT", "_INPHASE", "_OUTPHASE"],
   "sequence_family_map": {
+    "GRE_STEADY_STATE": "steady_state",
     "T2_TSE": "T2_anatomic",
     "T2_SE": "T2_anatomic",
     "T2_FLAIR": "T2_anatomic",

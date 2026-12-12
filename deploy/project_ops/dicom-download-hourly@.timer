@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect DICOM pipeline status each hour on %i
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -8,16 +8,28 @@ ID=r'[0-9a-f]{32}'
 class Denied(Exception):pass
 class Busy(Denied):pass
 
+def client_fingerprint_rotation(value):
+ if value is None:return {}
+ if (type(value) is not dict or set(value)!={'certificate_sha256','authorized_sha256'}
+     or any(type(fingerprint) is not str or not re.fullmatch('[0-9a-f]{64}',fingerprint) for fingerprint in value.values())
+     or value['certificate_sha256']==value['authorized_sha256']):
+  raise ValueError('CLIENT_CERTIFICATE_ROTATION')
+ return {value['certificate_sha256']:value['authorized_sha256']}
+
 class Store:
  def __init__(self,policy,published,state):
-  self.policy=Path(policy);self.published=Path(published);self.state=Path(state);self.state.mkdir(exist_ok=True,mode=0o700);self.lock=threading.Lock();self.active={};self.verified={}
+  self.policy=Path(policy);self.published=Path(published);self.state=Path(state);self.state.mkdir(exist_ok=True,mode=0o700);self.lock=threading.Lock();self.active={};self.peer_active={};self.verified={};self.cohorts=None;self.cohort_grants=None
+  self.capture_delivery=False
+  self.wal_anchor=sqlite3.connect(self.state/'usage.sqlite',timeout=30,check_same_thread=False)
+  self.wal_anchor.execute('PRAGMA synchronous=FULL')
+  if self.wal_anchor.execute('PRAGMA journal_mode=WAL').fetchone()[0]!='wal':self.wal_anchor.close();raise Denied()
   with self.db() as db:
    db.execute('CREATE TABLE IF NOT EXISTS usage(grant_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL)')
    db.execute('CREATE TABLE IF NOT EXISTS audit(at INTEGER, grant_id TEXT, action TEXT, result TEXT, bytes INTEGER)')
   leases.initialize(self)
  @contextmanager
  def db(self):
-  db=sqlite3.connect(self.state/'usage.sqlite',timeout=5);db.execute('PRAGMA synchronous=FULL')
+  db=sqlite3.connect(self.state/'usage.sqlite',timeout=30);db.execute('PRAGMA synchronous=FULL')
   try:
    with db:yield db
   finally:db.close()
@@ -25,9 +37,19 @@ class Store:
   if not re.fullmatch(ID,gid):raise Denied()
   try:
    if self.policy.stat().st_size>1024*1024:raise Denied()
-   p=json.loads(self.policy.read_text());g=p['grants'][gid];now=time.time()
+   p=json.loads(self.policy.read_text());g=p['grants'].get(gid)
+   if g is None and self.cohort_grants is not None:
+    from .cohorts import read_json
+    g=read_json(self.cohort_grants/(gid+'.json'),4096,root_owned=self.cohorts is None or self.cohorts.root_owned)
+   if g is None:raise Denied()
+   now=time.time()
    if g['status']!='APPROVED' or g['certificate_sha256']!=peer or not g['not_before']<=now<g['expires_at']:raise Denied()
    if not re.fullmatch(ID,g['export_id']) or not 1<=g['max_bytes']<=1024**4 or not 1<=g['rate_bytes_s']<=100*1024**2 or g['concurrency']!=1:raise Denied()
+   if g.get('parent_cohort'):
+    if self.cohorts is None:raise Denied()
+    self.cohorts.grant(g['parent_cohort'],peer)
+    status=self.cohorts.public(g['parent_cohort'],peer)
+    if status.get('state') in {'CANCELLED','EXPIRED'}:raise Denied()
    if g.get('lease_seconds') and (g['lease_seconds']!=600 or not 0<g['expires_at']-g['not_before']<=14*86400):raise Denied()
    return g
   except (OSError,ValueError,KeyError,TypeError):raise Denied() from None
@@ -47,30 +69,66 @@ class Store:
    if used+n>g['max_bytes']:raise Denied()
    db.execute('INSERT OR REPLACE INTO usage VALUES (?,?)',(gid,used+n));db.execute('INSERT INTO audit VALUES (?,?,?,?,?)',(int(time.time()),gid,action,'ALLOW',n))
   return g
- def enter(self,gid):
+ def enter(self,gid,peer=None):
   with self.lock:
-   if self.active.get(gid,0):raise Busy()
-   self.active[gid]=1
+   if gid in self.active or peer is not None and self.peer_active.get(peer,0)>=4:raise Busy()
+   self.active[gid]=peer
+   if peer is not None:self.peer_active[peer]=self.peer_active.get(peer,0)+1
  def leave(self,gid):
-  with self.lock:self.active.pop(gid,None)
+  with self.lock:
+   peer=self.active.pop(gid,None)
+   if peer is not None:
+    remaining=self.peer_active[peer]-1
+    if remaining:self.peer_active[peer]=remaining
+    else:del self.peer_active[peer]
 
 class Handler(BaseHTTPRequestHandler):
  protocol_version='HTTP/1.1'
  def log_message(self,*_):pass
+ def peer(self):
+  fingerprint=hashlib.sha256(self.connection.getpeercert(binary_form=True)).hexdigest()
+  return self.server.client_fingerprints.get(fingerprint,fingerprint)
  def answer(self,code,body=b'{}',headers=None):
   self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('Connection','close');self.send_header('X-Content-Type-Options','nosniff')
   for k,v in (headers or {}).items():self.send_header(k,v)
   self.end_headers();self.close_connection=True
   if self.command!='HEAD':self.wfile.write(body)
- def do_POST(self):self.answer(405)
- do_PUT=do_DELETE=do_PATCH=do_OPTIONS=do_TRACE=do_CONNECT=do_POST
+ def do_POST(self):
+  from .cohorts import CohortDenied,CohortBusy
+  match=re.fullmatch('/v1/cohorts/('+ID+')/(start|lease|cancel|resume|delivered)',self.path)
+  if not match or self.server.store.cohorts is None:self.answer(405);return
+  try:
+   if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length',[]))!=1:raise CohortDenied('LENGTH')
+   length=self.headers['Content-Length']
+   if not length.isdecimal() or not 0<int(length)<=512:raise CohortDenied('SIZE')
+   body=self.rfile.read(int(length))
+   if len(body)!=int(length):raise CohortDenied('SHORT_BODY')
+   peer=self.peer()
+   result=self.server.store.cohorts.submit(match[1],peer,match[2],json.loads(body))
+   self.answer(202,json.dumps(result).encode())
+  except CohortBusy:self.answer(429,headers={'Retry-After':'5'})
+  except (CohortDenied,OSError,ValueError,TypeError,KeyError):self.answer(404)
+ def deny_method(self):self.answer(405)
+ do_PUT=do_DELETE=do_PATCH=do_OPTIONS=do_TRACE=do_CONNECT=deny_method
  def do_HEAD(self):self.do_GET()
  def do_GET(self):
   store=self.server.store;entered=False;gid=''
   try:
    if self.headers.get('Transfer-Encoding') or self.headers.get('Content-Length') not in (None,'0'):raise Denied()
+   capture=re.fullmatch('/v1/cohorts/('+ID+')/capture-addenda/('+ID+')',self.path)
+   if capture and self.command=='GET' and store.capture_delivery:
+    from .capture_delivery import gateway_document
+    self.answer(200,gateway_document(store.cohorts,capture[1],capture[2],self.peer()))
+    return
+   cohort=re.fullmatch('/v1/cohorts/('+ID+')',self.path)
+   if cohort and store.cohorts is not None:
+    from .cohorts import CohortDenied
+    peer=self.peer()
+    try:self.answer(200,json.dumps(store.cohorts.public(cohort[1],peer)).encode())
+    except (CohortDenied,OSError,ValueError,KeyError,TypeError):self.answer(404)
+    return
    if len(self.headers.get_all('X-Export-Grant',[]))!=1:raise Denied()
-   gid=self.headers['X-Export-Grant'];peer=hashlib.sha256(self.connection.getpeercert(binary_form=True)).hexdigest();g=store.grant(gid,peer);m=store.manifest(g)
+   gid=self.headers['X-Export-Grant'];peer=self.peer();g=store.grant(gid,peer);m=store.manifest(g)
    if self.path=='/v1/exports/'+g['export_id']+'/lease':
     if self.command!='GET':raise Denied()
     self.answer(200,json.dumps(leases.renew(store,gid,peer)).encode());return
@@ -83,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
    if not match:raise Denied()
    a=next((a for a in m['artifacts'] if a['artifact_id']==match[1]),None)
    if not a or not re.fullmatch(ID+r'\.(nii|nii\.gz|npz|png|xlsx)',a['file']):raise Denied()
-   store.enter(peer);entered=True
+   store.enter(gid,peer);entered=True
    folder=store.published/g['export_id']/'artifacts'
    if folder.is_symlink():raise Denied()
    fd=os.open(folder/a['file'],os.O_RDONLY|os.O_NOFOLLOW)
@@ -117,7 +175,11 @@ class Handler(BaseHTTPRequestHandler):
     while remaining:
      nowstat=os.fstat(f.fileno())
      if (nowstat.st_size,nowstat.st_mtime_ns,nowstat.st_ino)!=(st.st_size,st.st_mtime_ns,st.st_ino):raise Denied()
-     b=f.read(min(256*1024,remaining))
+     # Precharge a bounded block, rather than synchronously committing quota
+     # every 256 KiB. Low-rate grants keep the original maximum burst; scope,
+     # lease, identity and cumulative quota are checked before every write.
+     block=min(4*1024**2,max(256*1024,g['rate_bytes_s']))
+     b=f.read(min(block,remaining))
      if not b:raise Denied()
      current=store.charge(gid,peer,len(b),expected=g,lease=lease);self.wfile.write(b);self.wfile.flush();remaining-=len(b);sent+=len(b)
      delay=sent/current['rate_bytes_s']-(time.monotonic()-began)
@@ -129,11 +191,16 @@ class Handler(BaseHTTPRequestHandler):
    if entered:self.close_connection=True
    else:self.answer(404)
   finally:
-   if entered:store.leave(peer)
+   if entered:store.leave(gid)
 
 class Server(ThreadingHTTPServer):
  daemon_threads=True;allow_reuse_address=True
- def __init__(self,address,store,context):self.store=store;self.context=context;self.slots=threading.BoundedSemaphore(8);super().__init__(address,Handler)
+ def __init__(self,address,store,context,allowed_clients=None,rotation=None):
+  self.store=store;self.context=context;self.slots=threading.BoundedSemaphore(8);self.allowed_clients=allowed_clients
+  self.client_fingerprints=client_fingerprint_rotation(rotation)
+  super().__init__(address,Handler)
+ def verify_request(self,request,address):
+  return self.allowed_clients is None or address[0] in self.allowed_clients
  def process_request(self,request,address):
   if not self.slots.acquire(blocking=False):request.close();return
   try:super().process_request(request,address)
@@ -148,6 +215,18 @@ class Server(ThreadingHTTPServer):
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--config',required=True);a=p.parse_args();c=json.loads(Path(a.config).read_text())
+ clients=None
+ if c.get('site_source_id') is not None:
+  from .direct_site import DIRECT,site_source
+  site=site_source(c);expected=DIRECT[site].split('/')[2].split(':')[0]
+  if (c['host'],c['port'])!=(expected,8444):raise ValueError('DIRECT_LISTENER_SCOPE')
+  clients={'192.0.0.217',expected}
  context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.minimum_version=ssl.TLSVersion.TLSv1_2;context.verify_mode=ssl.CERT_REQUIRED;context.load_cert_chain(c['certificate'],c['key']);context.load_verify_locations(c['ca'])
- store=Store(c['policy'],c['published'],c['state']);server=Server((c['host'],c['port']),store,context);server.serve_forever()
+ store=Store(c['policy'],c['published'],c['state'])
+ if c.get('cohort_registry'):
+  from .cohorts import CohortControl
+  store.cohorts=CohortControl(c['cohort_registry'],c['cohort_ingress'],c['cohort_status'],rate_limit=c.get('cohort_control_rate',30),site_source_id=c.get('site_source_id'))
+  store.cohort_grants=Path(c['cohort_grants'])
+  store.capture_delivery=c.get('ct_capture_delivery') is True and store.cohorts.site_source is not None
+ server=Server((c['host'],c['port']),store,context,allowed_clients=clients,rotation=c.get('client_fingerprint_rotation'));server.serve_forever()
 if __name__=='__main__':main()

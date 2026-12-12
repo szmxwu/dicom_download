@@ -223,6 +223,7 @@ test/*
 !test/test_ct_source_completeness.py
 !test/verify_ct_geometry_v4_real_source.py
 !test/test_memory_pipeline.py
+!test/test_web_memory_watchdog.py
 !test/test_disk_backpressure.py
 !test/test_task_recovery.py
 
@@ -232,3 +233,26 @@ test/*
 docs/*
 !docs/H217_RESTRICTED_RESEARCH_EXPORT_DESIGN_20261030.md
 !docs/H217_RESEARCH_EXPORT_DEPLOYMENT_20261030.md
+
+# Scoped cohort workflow and regression coverage
+!test/test_research_cohorts.py
+!docs/H217_RESEARCH_COHORT_WORKFLOW_20261105.md
+
+# Rolling cache delivery receipts and bounded publication coverage
+!test/test_cohort_delivery.py
+!docs/H217_ROLLING_CACHE_20261108.md
+
+# Root-declared upstream source contract and distinct provenance evidence
+!test/test_source_contract.py
+!docs/H217_UPSTREAM_SOURCE_CONTRACT_20261109.md
+!test/test_cohort_heartbeat.py
+
+# Fixed approved case-set budget policy documentation and regressions
+!test/test_case_budget_policy.py
+!docs/H217_APPROVED_CASE_BUDGET_POLICY_20261109.md
+
+!test/test_direct_site.py
+!test/test_direct_enrollment.py
+!test/test_batch_pipeline.py
+!docs/H217_DIRECT_RESEARCH_DOWNLOAD_PLAN_20261128.md
+!test/test_manual136.py

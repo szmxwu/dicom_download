@@ -49,7 +49,11 @@ from src.core.qc import assess_converted_file_quality as assess_converted_file_q
 from src.core.qc import assess_series_quality_converted as assess_series_quality_converted_impl
 from src.core.qc import assess_series_quality as assess_series_quality_impl
 from src.utils.offload import run_cpu_bound
-from src.utils.memory import heavy_processing_slot
+from src.utils.memory import (
+    estimate_series_memory_gb,
+    estimate_workflow_memory_gb,
+    heavy_processing_slot,
+)
 from pynetdicom import AE, evt, AllStoragePresentationContexts
 from pynetdicom.sop_class import (
     StudyRootQueryRetrieveInformationModelFind,
@@ -362,6 +366,8 @@ class DICOMDownloadClient:
         self.progress_callback = None
         # optional download progress callback: function(current_series, total_series, series_name)
         self.download_progress_callback = None
+        # Web 任务取消回调；内存背压等待与重处理入口共用，非 Web 调用保持 None。
+        self.memory_cancel_check = None
         # disk watermarks (GB) for download throttling
         try:
             self._download_high_watermark_gb = float(os.getenv('DOWNLOAD_HIGH_WATERMARK_GB', '45'))
@@ -1679,7 +1685,10 @@ class DICOMDownloadClient:
     
     def organize_dicom_files(self, extract_dir, organized_dir=None, output_format='nifti', min_series_files=None):
         """按Series整理并转换；串行路径与并行worker共用全局重处理背压。"""
-        with heavy_processing_slot():
+        with heavy_processing_slot(
+            estimated_gb=estimate_workflow_memory_gb(extract_dir),
+            cancel_check=getattr(self, 'memory_cancel_check', None),
+        ):
             return organize_dicom_files_impl(
                 self, extract_dir, organized_dir, output_format,
                 min_series_files=min_series_files
@@ -1687,7 +1696,10 @@ class DICOMDownloadClient:
 
     def _process_single_series(self, series_path, series_folder, output_format='nifti', min_series_files=None):
         """处理单个Series目录；转换和预览共享跨任务重内存槽位。"""
-        with heavy_processing_slot():
+        with heavy_processing_slot(
+            estimated_gb=estimate_series_memory_gb(series_path),
+            cancel_check=getattr(self, 'memory_cancel_check', None),
+        ):
             return process_single_series_impl(
                 self, series_path, series_folder, series_path,
                 output_format=output_format, min_series_files=min_series_files
@@ -1935,6 +1947,11 @@ class DICOMDownloadClient:
 
     def _generate_series_preview(self, series_dir, series_name, conversion_result, sample_dcm, modality):
         """为序列生成PNG预览图（CPU 密集，eventlet 下卸载到真实线程）"""
+        options = {}
+        if getattr(self, 'research_ct_capture', None) and (modality or '').upper() == 'CT':
+            from src.research_export.ct_capture_bridge import record_preview
+
+            options['on_ct_preview'] = lambda volume, preview: record_preview(self, volume, preview)
         return run_cpu_bound(
             generate_series_preview_impl,
             series_dir,
@@ -1942,7 +1959,8 @@ class DICOMDownloadClient:
             conversion_result,
             sample_dcm,
             modality,
-            self._sanitize_folder_name
+            self._sanitize_folder_name,
+            **options,
         )
     
     def _convert_with_dcm2niix(self, series_dir, series_name):
@@ -2016,8 +2034,11 @@ class DICOMDownloadClient:
         return run_cpu_bound(convert_with_python_libs_impl, self, series_dir, series_name)
     
     def extract_dicom_metadata(self, organized_dir, output_excel=None):
-        # 元数据阶段包含整卷 QC；与转换/预览共用跨任务重内存槽位。
-        with heavy_processing_slot():
+        # 元数据阶段包含转换后 QC；与转换/预览共用跨任务重内存槽位。
+        with heavy_processing_slot(
+            estimated_gb=estimate_workflow_memory_gb(organized_dir, bytes_per_voxel=4.0),
+            cancel_check=getattr(self, 'memory_cancel_check', None),
+        ):
             return extract_dicom_metadata_impl(
                 organized_dir=organized_dir,
                 output_excel=output_excel,

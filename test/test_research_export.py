@@ -66,11 +66,16 @@ def certificates(tmp_path_factory):
   run('req','-new','-newkey','rsa:2048','-nodes','-keyout',name+'.key','-out',name+'.csr','-subj','/CN='+name)
   (p/(name+'.ext')).write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage='+purpose+'\nsubjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\n')
   run('x509','-req','-in',name+'.csr','-CA','ca.crt','-CAkey','ca.key','-CAcreateserial','-out',name+'.crt','-days','1','-extfile',name+'.ext')
+ run('x509','-req','-in','client.csr','-CA','ca.crt','-CAkey','ca.key','-CAcreateserial','-out','renewed.crt','-days','1','-extfile','client.ext')
+ (p/'renewed.key').symlink_to(p/'client.key')
  return p
 
 @pytest.fixture
-def gateway(source,tmp_path,certificates):
- src,review=source;root=tmp_path/'export';m=publish(src,review,root,'test',b'k'*32);gid='a'*32;p=certificates;fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((p/'client.crt').read_text())).hexdigest();policy=tmp_path/'policy.json';g={'status':'APPROVED','certificate_sha256':fp,'export_id':m['export_id'],'project_id':'test','manifest_sha256':digest(root/'published'/m['export_id']/'manifest.json'),'not_before':0,'expires_at':time.time()+600,'max_cases':100,'max_bytes':1000000,'rate_bytes_s':1000000,'concurrency':1};policy.write_text(json.dumps({'grants':{gid:g}}));store=Store(policy,root/'published',tmp_path/'state');ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(p/'server.crt',p/'server.key');ctx.load_verify_locations(p/'ca.crt');server=Server(('127.0.0.1',0),store,ctx);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+def gateway(source,tmp_path,certificates,request):
+ src,review=source;root=tmp_path/'export';m=publish(src,review,root,'test',b'k'*32);gid='a'*32;p=certificates;fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((p/'client.crt').read_text())).hexdigest();policy=tmp_path/'policy.json';g={'status':'APPROVED','certificate_sha256':fp,'export_id':m['export_id'],'project_id':'test','manifest_sha256':digest(root/'published'/m['export_id']/'manifest.json'),'not_before':0,'expires_at':time.time()+600,'max_cases':100,'max_bytes':1000000,'rate_bytes_s':1000000,'concurrency':1};policy.write_text(json.dumps({'grants':{gid:g}}));store=Store(policy,root/'published',tmp_path/'state');ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(p/'server.crt',p/'server.key');ctx.load_verify_locations(p/'ca.crt')
+ renewal_hash=hashlib.sha256(ssl.PEM_cert_to_DER_cert((p/'renewed.crt').read_text())).hexdigest()
+ rotation={'certificate_sha256':renewal_hash,'authorized_sha256':fp} if getattr(request,'param',False) else None
+ server=Server(('127.0.0.1',0),store,ctx,rotation=rotation);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
  def get(path,headers=None,client='client',method='GET'):
   c=ssl.create_default_context(cafile=p/'ca.crt')
   if client:c.load_cert_chain(p/(client+'.crt'),p/(client+'.key'))
@@ -103,6 +108,19 @@ def test_certificates_revocation_expiry_quota(gateway):
   new=dict(g,**updates);policy.write_text(json.dumps({'grants':{gid:new}}))
   with pytest.raises(urllib.error.HTTPError) as e:get(url)
   assert e.value.code==404
+
+@pytest.mark.parametrize('gateway',[False,True],indirect=True)
+def test_client_renewal_preserves_only_original_grant(gateway,request):
+ get,m,gid,policy,g,_=gateway
+ url='/v1/exports/'+m['export_id']+'/manifest'
+ if request.node.callspec.params['gateway']:
+  with get(url,client='renewed') as response:assert response.status==200
+  policy.write_text(json.dumps({'grants':{gid:dict(g,status='REVOKED')}}))
+ else:
+  with get(url,client='client') as response:assert response.status==200
+ for client in ('other','renewed'):
+  with pytest.raises(urllib.error.HTTPError) as error:get(url,client=client)
+  assert error.value.code==404
 
 def test_active_stream_rechecks_scope(gateway):
  _,_,gid,policy,g,store=gateway;peer=g['certificate_sha256'];store.charge(gid,peer,2,expected=g)
@@ -357,11 +375,11 @@ def test_quota_exhaustion_cannot_be_renewed(gateway):
 
 
 def test_lingering_stream_slot_is_retryable_not_authorization_denial(gateway):
- get,m,gid,_,g,store=gateway;peer=g['certificate_sha256'];store.enter(peer)
+ get,m,gid,_,g,store=gateway;peer=g['certificate_sha256'];store.enter(gid,peer)
  try:
   with pytest.raises(urllib.error.HTTPError) as e:get('/v1/artifacts/'+m['artifacts'][0]['artifact_id']+'/content')
   assert e.value.code==429 and e.value.headers['Retry-After']=='5'
- finally:store.leave(peer)
+ finally:store.leave(gid)
  with get('/v1/artifacts/'+m['artifacts'][0]['artifact_id']+'/content') as r:assert r.status==200
 
 

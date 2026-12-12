@@ -1,4 +1,4 @@
-"""Durable, serial download queue. Contains no upstream task submission capability."""
+"""Durable artifact queue; opaque registered cohorts use a separate scoped control path."""
 import json
 import os
 import pwd
@@ -11,7 +11,7 @@ from pathlib import Path
 from .fetch import Fetch, ID, error_code
 
 ACTIVE = ('QUEUED', 'RUNNING', 'RETRY_WAIT')
-RETRYABLE = {'SERVICE_UNAVAILABLE', 'UPSTREAM_UNAVAILABLE', 'RETRY_LATER', 'DISK_PRESSURE'}
+RETRYABLE = {'SERVICE_UNAVAILABLE', 'UPSTREAM_UNAVAILABLE', 'RETRY_LATER', 'DISK_PRESSURE', 'REQUEST_FAILED'}
 
 
 class DurableFetch(Fetch):
@@ -22,12 +22,30 @@ class DurableFetch(Fetch):
         self.wake = threading.Event()
         self.shutdown = threading.Event()
         self.worker = None
-        with self.db() as db:
+        self.workers = []
+        # SQLite permits one writer. Coordinate our writer connections before
+        # BEGIN IMMEDIATE so busy workers cannot starve a progress commit until
+        # SQLite's timeout kills the daemon and interrupts every data stream.
+        # Network transfers and read-only WAL observers do not hold this lock.
+        self.write_lock = threading.RLock()
+        self.worker_count = c.get("workers", 1)
+        if type(self.worker_count) is not int or not 1 <= self.worker_count <= 8:
+            raise ValueError("worker_limit")
+        # Keep WAL/SHM owned and open for the daemon lifetime. Closing the last
+        # connection after every progress commit would checkpoint/unlink them
+        # repeatedly and let an external status reader recreate the sidecars.
+        self.wal_anchor = sqlite3.connect(self.database, timeout=30, check_same_thread=False)
+        self.wal_anchor.execute('PRAGMA synchronous=FULL')
+        if self.wal_anchor.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            self.wal_anchor.close()
+            raise ValueError('queue_journal_mode')
+        with self.write_db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, '
                        'grant_id TEXT, artifact_id TEXT, kind TEXT, batch_id TEXT, state TEXT, '
                        'next_at REAL, created_at REAL, payload TEXT)')
             db.execute('CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(state,next_at)')
             db.execute('CREATE INDEX IF NOT EXISTS batch_jobs ON jobs(batch_id,state)')
+            db.execute('CREATE INDEX IF NOT EXISTS stream_jobs ON jobs(grant_id,kind,state)')
             for (raw,) in db.execute("SELECT payload FROM jobs WHERE state='RUNNING' OR (state='SUCCEEDED' AND payload LIKE ?)", ('%"error"%',)).fetchall():
                 job = json.loads(raw)
                 if job['state']=='SUCCEEDED':
@@ -37,12 +55,17 @@ class DurableFetch(Fetch):
                     job.update(state='QUEUED', next_at=0)
                     self.save(db, job)
         os.chmod(self.database, 0o600)
+        from .cohort_fetch import CohortFollower
+        self.cohorts=CohortFollower(self)
 
-    def db(self):
-        db = sqlite3.connect(self.database, timeout=10)
+    def db(self, writer=False):
+        db = sqlite3.connect(self.database, timeout=30)
         db.execute('PRAGMA synchronous=FULL')
         # sqlite connection contexts do not close connections on their own.
-        return _Database(db)
+        return _Database(db, self.write_lock if writer else None)
+
+    def write_db(self):
+        return self.db(writer=True)
 
     @staticmethod
     def save(db, job):
@@ -52,8 +75,14 @@ class DurableFetch(Fetch):
                     job.get('batch_id'), job['state'], job.get('next_at', 0), job['created_at'], json.dumps(job)))
 
     def persist(self, jid):
-        with self.db() as db:
-            self.save(db, self.jobs[jid])
+        with self.write_db() as db:
+            job = self.jobs[jid]
+            if job.get('state') == 'FAILED' and job.get('error') in RETRYABLE:
+                # Other workers/followers must not observe a terminal failure
+                # between Fetch.download() and this queue's retry decision.
+                job = dict(job, state='RUNNING')
+                job.pop('error', None)
+            self.save(db, job)
 
     @staticmethod
     def new_job(gid, aid=None, batch_id=None):
@@ -65,11 +94,17 @@ class DurableFetch(Fetch):
         c = json.loads(self.config.read_text())
         if uid not in {pwd.getpwnam(n).pw_uid for n in c['clients']}:
             raise ValueError('caller_denied')
+        if request.get('operation')=='health':
+            if set(request)!={'operation'}:raise ValueError('operation_denied')
+            return self.cohorts.health()
+        if str(request.get('operation','')).startswith('cohort_'):
+            return self.cohorts.call(request)
         gid = request.get('grant_id', '')
         if not re.fullmatch(ID, gid):
             raise ValueError('invalid_grant')
         # Local configured identity only. Offline enqueue must not require a TLS connection.
-        if gid not in c['grants']:
+        from .cohort_fetch import configured_grants
+        if gid not in configured_grants(c):
             raise ValueError('unknown_grant')
         op = request.get('operation')
         if op == 'manifest' and set(request) == {'operation', 'grant_id'}:
@@ -78,7 +113,7 @@ class DurableFetch(Fetch):
             jid = request['job_id']
             if not re.fullmatch(ID, jid):
                 raise ValueError('invalid_job')
-            with self.lock, self.db() as db:
+            with self.lock, (self.write_db() if op == 'resume' else self.db()) as db:
                 row = db.execute('SELECT payload FROM jobs WHERE job_id=? AND grant_id=?', (jid, gid)).fetchone()
                 if not row:
                     if op == 'job':
@@ -106,7 +141,7 @@ class DurableFetch(Fetch):
         aid = request.get('artifact_id')
         if op == 'download' and not re.fullmatch(ID, aid or ''):
             raise ValueError('invalid_artifact')
-        with self.lock, self.db() as db:
+        with self.lock, self.write_db() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT payload FROM jobs WHERE grant_id=? AND '
                              'artifact_id IS ? AND state IN (?,?,?) LIMIT 1', (gid, aid, *ACTIVE)).fetchone()
@@ -114,7 +149,7 @@ class DurableFetch(Fetch):
                 return json.loads(row[0])
             now = time.monotonic()
             self.started = [t for t in self.started if now-t < 60]
-            if len(self.started) >= 30 or db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= 50000:
+            if len(self.started) >= 30 or db.execute('SELECT COUNT(*) FROM jobs WHERE state IN ("QUEUED","RUNNING","RETRY_WAIT")').fetchone()[0] >= 50000:
                 raise ValueError('job_limit')
             self.started.append(now)
             job = self.new_job(gid, aid)
@@ -130,9 +165,9 @@ class DurableFetch(Fetch):
         ids = [a['artifact_id'] for a in artifacts]
         if len(ids) != len(set(ids)) or any(not re.fullmatch(ID, aid) for aid in ids):
             raise ValueError('invalid_artifact')
-        with self.lock, self.db() as db:
+        with self.lock, self.write_db() as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]+len(ids) > 50000:
+            if db.execute('SELECT COUNT(*) FROM jobs WHERE state IN ("QUEUED","RUNNING","RETRY_WAIT")').fetchone()[0]+len(ids) > 50000:
                 raise ValueError('job_limit')
             for aid in ids:
                 child = self.new_job(job['grant_id'], aid, job['job_id'])
@@ -143,7 +178,8 @@ class DurableFetch(Fetch):
             self.save(db, job)
 
     def aggregate(self):
-        with self.db() as db:
+        with self.write_db() as db:
+            db.execute('BEGIN IMMEDIATE')
             parents = db.execute("SELECT payload FROM jobs WHERE kind='batch' AND state='RUNNING'").fetchall()
             for (raw,) in parents:
                 job = json.loads(raw)
@@ -157,9 +193,12 @@ class DurableFetch(Fetch):
 
     def run_once(self):
         self.aggregate()
-        with self.db() as db:
-            row = db.execute("SELECT payload FROM jobs WHERE state IN ('QUEUED','RETRY_WAIT') "
-                             "AND next_at<=? ORDER BY created_at LIMIT 1", (time.time(),)).fetchone()
+        with self.write_db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT j.payload FROM jobs j WHERE j.state IN ('QUEUED','RETRY_WAIT') "
+                             "AND j.next_at<=? AND NOT EXISTS (SELECT 1 FROM jobs active "
+                             "WHERE active.grant_id=j.grant_id AND active.kind='artifact' AND active.state='RUNNING') "
+                             "ORDER BY j.created_at LIMIT 1", (time.time(),)).fetchone()
             if not row:
                 return False
             job = json.loads(row[0])
@@ -169,7 +208,7 @@ class DurableFetch(Fetch):
         try:
             if time.time() >= job.get('approval_until', job['created_at']+14*86400):
                 job.update(state='BLOCKED', error='APPROVAL_EXPIRED')
-                with self.db() as db:
+                with self.write_db() as db:
                     self.save(db, job)
                 return True
             if job['kind'] == 'batch':
@@ -189,7 +228,7 @@ class DurableFetch(Fetch):
                 job.update(state='RETRY_WAIT', next_at=min(deadline, time.time()+delay))
             elif job.get('error') in ('ACCESS_DENIED_OR_NOT_READY', 'UNKNOWN_GRANT', 'TLS_CERTIFICATE_ERROR'):
                 job['state'] = 'BLOCKED'
-            with self.db() as db:
+            with self.write_db() as db:
                 self.save(db, job)
                 if job['state'] == 'BLOCKED':
                     # Denied batch authority must not fan out into thousands of retries.
@@ -209,25 +248,40 @@ class DurableFetch(Fetch):
                     if not self.run_once():
                         self.wake.wait(2)
                         self.wake.clear()
-                except Exception:
+                except Exception as error:
+                    import logging,traceback
+                    frames=[(Path(f.filename).name,f.name,f.lineno) for f in traceback.extract_tb(error.__traceback__)[-5:]]
+                    logging.getLogger('DICOMApp').error('RESEARCH_QUEUE_WORKER_FAILED type=%s code=%s sqlite=%s frames=%s',type(error).__name__,error_code(error),getattr(error,'sqlite_errorname','NONE'),frames)
                     os._exit(1)  # systemd restarts and recovers persisted jobs.
-        self.worker = threading.Thread(target=loop, daemon=True)
-        self.worker.start()
+        self.workers = [threading.Thread(target=loop, name='research-download-'+str(i), daemon=True)
+                        for i in range(self.worker_count)]
+        for worker in self.workers:
+            worker.start()
+        self.worker = self.workers[0]
+        self.cohorts.start()
 
     def stop(self):
         self.shutdown.set()
         self.wake.set()
+        self.wal_anchor.close()
 
 
 class _Database:
-    def __init__(self, db):
+    def __init__(self, db, write_lock=None):
         self.db = db
+        self.write_lock = write_lock
 
     def __enter__(self):
+        if self.write_lock is not None:
+            self.write_lock.acquire()
         return self.db
 
     def __exit__(self, kind, value, traceback):
         try:
             self.db.rollback() if kind else self.db.commit()
         finally:
-            self.db.close()
+            try:
+                self.db.close()
+            finally:
+                if self.write_lock is not None:
+                    self.write_lock.release()

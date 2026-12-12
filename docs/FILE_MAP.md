@@ -1,4 +1,46 @@
+[研究 CT 源端取证](RESEARCH_CT_CAPTURE.md) 说明 `src/research_export/ct_capture_bridge.py`、本机 Web、转换清理和发布回执的接入及验证入口。
+
+2026-12-10，`src/research_export/capture_delivery.py` 负责在现有直连网关发布和收取固定范围的签名补采回执。217 使用 `deploy/research_export/research-fetch-ct-capture.timer`，实机范围和配置见[自动收取](RESEARCH_CT_CAPTURE.md#直连补采回执自动收取)。
+
+2026-12-04，`deploy/h136_release/h136_candidate.py` 将 217 选定的研究 worker 源码作为待审核候选投递到 211。`dicom136-release review-candidate` 与 `push-candidate` 分别供 211 审查和签名上传。[217 提交流程](H217_H136_RESEARCH_RELEASE_20261204.md)。
+
+2026-12-04，`deploy/h136_release/h136_research_update.py` 实施 136 研究 worker 控制台版本切换，`install_research_console.py` 引导一次性安装。211 的 `dicom136-release push-research` 复用现有 HTTPS 入口及签名。详[一条命令更新](../../remote136/NEXT_STEPS.md#研究下载代码的一条命令更新)。
+
+2026-12-03，`deploy/h136_release/` 为 136 DICOM Web 签名发布、接收和本机切换代码。8445 经 `deploy/research_export/control/direct_enrollment_https.py` 分派至独立版本路由。测试为 `test/test_h136_release.py`，现场安装见[136 发布说明](../../remote136/NEXT_STEPS.md#136-的-dicom-web-版本上传)。
+
+2026-12-02，`deploy/project_ops/dicom_download_hourly.py` 与同目录 systemd 单元负责 211、193、217 整点巡检。`test/test_dicom_download_hourly.py` 验证接收器重启不会刷新历史落盘计数。详[巡检说明](H217_DIRECT_RESEARCH_DOWNLOAD_PLAN_20261128.md#2026-12-02-每小时巡检与夜间排查)。
+
+2026-11-13 新增deploy/project_ops/manual136.py及manual136_skill/SKILL.md、test/test_manual136.py；136共享手工更新指南H217_H136_MANUAL_STAGING_20261113.md。
+
+2026-11-13：src/research_export/case_outcomes.py负责受保护账本技术失败分类与部分完成验证；deploy/research_export/control/plan_policy.py为211固定病例计划消费/自动登记策略；docs/H217_DOWNLOAD_CONTINUITY_20261113.md记录协议与验收。
+
 # FILE_MAP.md — 目录职责与高风险区域
+
+2026-11-12：docs/H217_BATCH_CPU_IO_EFFICIENCY_20261112.md记录来源终态释放/中间处理限速与性能观测；deploy/research_export/install_cohorts193.py含新的4CPU/Nice5/BE4/IOWeight50默认值，download_skill说明各阶段实际并发边界。
+
+[CT双来源闲置与回收生命周期](H217_CT_IDLE_SOURCE_CACHE_LIFECYCLE_20261112.md)：1058处容量停滞、旧heart/UID策略遗漏、registered_acked_dicom193选择器、私有bind及72测试；代码`src/research_export/legacy_reclaim.py`、`test/test_legacy_reclaim.py`。
+`H217_DOWNLOAD_AUTORECOVERY_AND_H193_ISOLATION_20261112.md`：独立续租/状态/看门狗与固定恢复、ZIP目录实际预留、SSD私有状态及193应用降权；`deploy/project_ops/recover_fetch.py`为固定本机恢复入口，`download_skill/SKILL.md`为研究下载规范。
+
+## 217研发与193项目维护
+
+- `H217_MIGRATION_AND_PROJECT_OPS_20261112.md`：目录、凭据边界、发布流程及验收/未覆盖项。
+- `deploy/project_ops/server.py`：安装到193项目之外的冻结强制入口，固定操作/安全解析/版本签名/后台与恢复。
+- `deploy/project_ops/client.py`：217 `dicom193`；`publisher.py`：211 root签发固定版本，不含193管理口令。
+- `deploy/project_ops/skill/SKILL.md`及`test/test_project_ops.py`：维护技能与路径/签名/恢复/保密反例。
+- `MIGRATION_MANIFEST_20261112.json`：217导入基线及SSD/HDD映射，不含原始.env。
+
+2026-11-11：`test/test_source_queue_reservations.py`覆盖来源预取和本地持久预留；[双来源恢复](H217_DUAL_SOURCE_PREFETCH_20261111.md)记录当前验收。临时监测和原失败一次恢复源码/证据在211私有`~/ct_dicom_parallel_20261111/`，实际部署及回退边界见报告。
+
+- [heart持续batch修复](H217_HEART_BATCH_RECOVERY_20261109.md)：193临时RAGFlow暂停/恢复、8例缓冲、阶段预留、三库WAL/FULL长期连接、4MiB配额及217 2GiB和现场边界；新增契约回归test/test_heart_pipeline_recovery.py。
+
+
+## 2026-11-09 heart吞吐与交付恢复
+
+`test/test_heart_pipeline_recovery.py`覆盖同NIfTI cohort不同病例重叠/NPZ串行/同源公平、源块先计费/拒绝不写/原版本续传，以及真实TLS单grant/多grant/证书上限。`cohort_source.py`4MiB有界源读取；`cohort_worker.py`全局3/来源2/NIfTI cohort2；`gateway.py`单grant1/证书4流；`deploy/research_export/research-fetch.service`512MiB有限内存。现场配置为217 `/etc/systemd/system.control/research-fetch.service.d/50-MemoryMax.conf`，持久且不需重启。私有部署、完整性和持续观察 `/home/ubuntu/h217_heart_download_repair_20261109/`。
+
+## 2026-11-09 有界batch与状态恢复
+
+`src/research_export/batch_pipeline.py`：root有限策略、来源任务归属、缓存最坏预留、空闲及空载失败窗口恢复；`cohort_worker.py`：每cohort处理名额及受限线程池；`queue.py`：原子认领/单grant流；`cohort_fetch.py`：5秒跟随、低频租约和只读状态重查。`test/test_batch_pipeline.py`及[部署说明](H217_BATCH_PIPELINE_20261109.md)。
 
 ## 2026-10-23当前：v4已部署193生产
 
@@ -20,7 +62,7 @@ src/
 │   ├── preview.py           # PNG 预览（保持长宽比；窗口不信任校验，见 D13/D14）
 │   ├── mr_clean.py          # MR 序列分类（规则在 mr_clean_config.json）
 │   └── constants.py         # 过滤关键词/例外表/白名单/非图像模态/模态同义词/规则指纹
-├── web/app.py               # Flask + SocketIO：任务队列（闸门3并发+冗余线程+3h看门狗）、REST API、清理守护
+├── web/app.py               # Flask + SocketIO：任务队列（`MAX_CONCURRENT_TASKS` env，默认3；冗余线程+3h看门狗）、REST API、清理守护
 ├── cli/download.py          # HTTP API 批量客户端（4 级流水线，串行模式重叠提交与本地下载）
 ├── cli/download_batch.py    # 批量客户端（轮询看到终态即释放 inflight 槽）
 ├── cli/copy_files.py        # 多线程 PNG 拷贝（mask 过滤）
@@ -81,3 +123,21 @@ src/
 - `src/core/mr_index.py`：增强 MR 功能组来源解析、可选 header 帧索引及 Excel 摘要；不声称转换体积已对齐。
 - `test/test_mr_semantics.py`：语义反例、标准/增强 DICOM、缓存与 Excel 集成回归。
 - `docs/MR_SEMANTICS_V2.md`：输出契约、默认开关、兼容性与未完成的实证验证。
+
+## 固定研究cohort（2026-11-05）
+
+`src/research_export/cohorts.py`：不可变范围、控制队列与预算账本；`cohort_source.py`：固定loopback来源与ZIP续传；`cohort_worker.py`：私有获取、复核与子批发布；`cohort_admin.py`：193 root登记/复核/撤销；`cohort_fetch.py`：217后台跟随和已发布子批接收。独立安装器在`deploy/research_export/install_cohorts{193,217}.py`，回归`test/test_research_cohorts.py`。契约与覆盖见`H217_RESEARCH_COHORT_WORKFLOW_20261105.md`；真实PACS和真实像素策略仍需具体范围，不能由合成证明代替。
+
+2026-11-08双来源增量：cohorts.py固定source_id及URL表、cohort_source.py有限适配，cohort_worker.py按每个不可变cohort选源，cohort_fetch.py核对本地来源绑定。新申请/已登记ID查找及投递说明见H217_RESEARCH_COHORT_WORKFLOW_20261105.md末节；不对217开放136原5005。
+
+2026-11-08滚动交付：`cohort_delivery.py`负责root限定缓存/专属回收，`bounded_output.py`限制发布编码写入；`cohorts.py`持久确认及幂等扩展预留，`cohort_fetch.py`自动确认，`fetch.py`提供持久文件身份。`test/test_cohort_delivery.py`覆盖回收安全/恢复/输出边界；部署及尚待的旧缓存调整见H217_ROLLING_CACHE_20261108.md。
+
+2026-11-09 `cohort_worker.py`按最后处理批次轮转，避免旧审核/交付背压饿死新来源；root滚动登记列表按tick读取，无需为新登记重启下载。相关回归在`test/test_cohort_delivery.py`，部署证据211私有`~/xray1202_registration_20261109/FAIRNESS_DEPLOYMENT.json`。
+
+2026-11-09 固定病例预算（193已部署、原三scope启用）：`src/research_export/case_budget_policy.py`提供root固定原spec授信、确定性累计限额及登记hook；`cohorts.py`双额原子幂等预留，`cohort_worker.py`独立effective_limits及有限诊断，`test/test_case_budget_policy.py`回归。schema与边界见[固定病例预算说明](H217_APPROVED_CASE_BUDGET_POLICY_20261109.md)。
+
+### 已确认本地任务副本回收（2026-11-09）
+
+`src/research_export/legacy_reclaim.py`：独立root策略固定原heart；研究账本只读，不调用worker恢复构造，不重放来源请求；真正unlink降权到原wmx UID。193 `/etc/research-cohort/legacy-results-reclaim.json`及`research-legacy-results-reclaim.timer`；30分钟保护、目标110GiB、每轮32例/每分钟，仅已验证ACK/DELIVERED且原任务completed的本地UUID结果目录/ZIP。策略到期无动作，共享cache及未知历史保留。测试`test/test_legacy_reclaim.py`、边界D37、验收H217_CT_CAPACITY_ALERT_20261109.md。
+
+`src/research_export/queue.py`的`write_db()`协调接收daemon内部写事务；`db()`仍供WAL状态读取。写锁不跨网络/产物传输。真实争用/并行读取/回滚反例在`test/test_fetch_write_serialization.py`；四流及同grant互斥验收在`test/test_batch_pipeline.py`。运维报告`RAGFLOW_RESUME_AND_HEART_STATUS_20261109.md`。

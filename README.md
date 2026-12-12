@@ -8,7 +8,13 @@ A unified client for downloading DICOM files from PACS servers and processing th
 
 Developer/agent documentation lives in `docs/` (see `docs/DOCUMENTATION_SYSTEM.md` for the layout): architecture decisions (`DECISIONS.md`), known issues (`KNOWN_ISSUES.md`), rejected approaches (`DEAD_ENDS.md`), file map (`FILE_MAP.md`), and deployment guide (`DEPLOY_INSTRUCTIONS.md`). Agent collaboration principles are in `AGENTS.md`.
 
+## H217 development and H193 maintenance
+
+The development checkout is `/home/research-dev/work/python/dicom_download`, with `conda activate dicom_download`. Keep real production `.env` files on trusted H193/H211; H217 uses a separate loopback development profile. `dicom193 status`, `check` and source staging use a project-only channel; production code requires the trusted H211 publisher's version-specific signature. See [storage, maintenance and security boundaries](docs/H217_MIGRATION_AND_PROJECT_OPS_20261112.md).
+
 ## Features
+
+H217 can stage a Windows136 update with `dicom136 stage`. Files arrive through the fixed shared handoff directory; a human must still copy them into136's separate execution directory and start the application. See [manual Windows staging](docs/H217_H136_MANUAL_STAGING_20261113.md).
 
 - **Direct PACS Integration**: Communicate directly with PACS servers using DICOM protocols (C-FIND, C-MOVE).
 - **Metadata Extraction**: Extract DICOM tags to Excel files. Supports customizable templates for different modalities (MR, CT, DX, MG).
@@ -22,6 +28,10 @@ Developer/agent documentation lives in `docs/` (see `docs/DOCUMENTATION_SYSTEM.m
 ## Restricted research exports
 
 `src/research_export` provides a separate mTLS artifact gateway and an identity-isolated download service for approved NIfTI/NPZ, metadata and PNG exports. Legacy PACS and administration APIs are not exposed through this gateway. Trusted-side publication requires a file-bound review and explicit dataset grants. The fetch service supports durable batches, automatic retry/resume and short access leases within a fixed approval of up to 14 days. See [deployment and usage](docs/H217_RESEARCH_EXPORT_DEPLOYMENT_20261030.md) for supported formats and limits.
+
+Fixed, administrator-registered cohorts with a bound source (`dicom193` or `dicom136`) can be acquired and converted by the trusted H193 worker, held for SHA-bound privacy/quality review, then published as immutable sub-batches and automatically fetched by H217. The research client uses only opaque cohort IDs; it cannot submit patient identifiers or arbitrary legacy API options. See [cohort workflow](docs/H217_RESEARCH_COHORT_WORKFLOW_20261105.md). Root-enabled rolling cohorts reclaim only their private scratch and publication copies after the durable H217 client confirms the exact SHA-verified sub-batch; see [rolling cache](docs/H217_ROLLING_CACHE_20261108.md).
+
+An administrator may opt a precisely scoped cohort into a root-protected upstream source contract when the upstream service is explicitly trusted as already deidentified. This records an upstream assertion, not independent pixel review, and still requires actual format rebuilding, SHA checks, original budgets and confirmed delivery before scratch reclamation. See [source contract and provenance](docs/H217_UPSTREAM_SOURCE_CONTRACT_20261109.md).
 
 ## Installation
 
@@ -78,10 +88,15 @@ Key behavior:
 Conversion, preview generation, and metadata QC share a global heavy-work gate across tasks. This limits peak memory without stopping PACS reception; the existing pending-series queue continues to provide producer backpressure.
 
 ```ini
+# Web task workers (default 3; use 1 during memory-pressure recovery)
+MAX_CONCURRENT_TASKS=3
 # Maximum concurrent conversion/preview/metadata-QC units (default 2)
 HEAVY_PROCESSING_MAX_WORKERS=2
-# Defer additional heavy work below this available-memory level (GiB, default 2.0)
+# Required available-memory reserve after admitting heavy work (GiB, default 2.0)
 MEMORY_MIN_AVAILABLE_GB=2.0
+# Fallback estimate and conversion working bytes per voxel (defaults 2.0 GiB / 12)
+MEMORY_DEFAULT_ESTIMATE_GB=2.0
+MEMORY_BYTES_PER_VOXEL=12
 # Pause PACS downloads below 40 GiB free; resume at 60 GiB free
 DOWNLOAD_LOW_WATERMARK_GB=40
 DOWNLOAD_HIGH_WATERMARK_GB=60
@@ -93,7 +108,7 @@ CACHE_MAX_GB=180
 CACHE_MIN_FREE_GB=60
 ```
 
-One heavy operation is always allowed to make progress, even below the threshold, so a persistently busy host cannot starve the pipeline. If `psutil` is unavailable, Linux uses `/proc/meminfo`; on other platforms without `psutil`, only the worker limit is enforced. `NUM_CONVERTERS` remains the per-task converter setting.
+Heavy work is admitted by both worker count and estimated memory. DICOM/NIfTI/NPZ headers provide voxel-based estimates without loading pixels; subsequent admissions account for memory already reserved. Pressure causes a logged, cancellable wait rather than a per-series timeout failure. If `psutil` is unavailable, Linux uses `/proc/meminfo`; on other platforms without `psutil`, only worker and cgroup limits apply. `NUM_CONVERTERS` remains the per-task converter setting.
 
 **Client reconnect recovery:** server workflows continue after a client disconnect. Resubmitting the same accession with identical options reuses the running task (`status='existing'`, `reused=True`) instead of downloading twice; after completion, the same request loads the result from disk cache. Interrupting a ZIP download does not invalidate the cached result.
 
@@ -503,3 +518,5 @@ Additional Windows-specific checks:
 ### Known Issues
 
 See the project `AGENTS.md` for a list of known quirks and architectural notes.
+
+193普通应用使用独立dicom-app服务账户；217研究下载支持research-fetch health/recover及dicom193 repair-download固定恢复，详[自主恢复说明](docs/H217_DOWNLOAD_AUTORECOVERY_AND_H193_ISOLATION_20261112.md)。

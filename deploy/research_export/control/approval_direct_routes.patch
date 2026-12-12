@@ -1,0 +1,117 @@
+--- a/211/adapters.py
++++ b/211/adapters.py
+@@ -18,6 +18,7 @@
+   if self.current is None:self.current=SignedTransport(self.c)
+   return self.current
+  def __call__(self,host,payload):return self.load()(host,payload)
++ def register_direct(self,request_id,spec,selection_digest):return self.load().register_direct(request_id,spec,selection_digest)
+  def prepare_target(self,receipt):return self.load().prepare_target(receipt)
+  def confirmed(self,receipt):return self.load().confirmed(receipt)
+ 
+--- a/211/dicom_adapter.py
++++ b/211/dicom_adapter.py
+@@ -154,7 +154,13 @@
+    if old:raise RuntimeError('PARTIAL_REGISTRATION_REQUIRES_RECONCILIATION') from None
+    raise
+   if reservation:atomic(*reservation)
+-  state=old or {'request_sha256':sha,'state':'PREPARED','sources':{}};atomic(journal,state)
++  direct_sources = set(self.c.get('direct_sources', []))
++  require(direct_sources <= {'dicom193', 'dicom136', 'dicoma800'}, 'DIRECT_SOURCE_CONFIG')
++  routes = {r['source_id']: 'direct-v1' for r, _, _ in decoded
++            if r['source_id'] in direct_sources
++            and r['selected_cases_sha256'] not in self.c.get('existing_cohorts', {})}
++  state = old or {'request_sha256': sha, 'state': 'PREPARED', 'sources': {}, 'routes': routes}
++  atomic(journal,state)
+   receipts=[]
+   for r,cases,raw in decoded:
+    sid=r['source_id'];rid=hashlib.sha256((request_id+':'+sid).encode()).hexdigest()[:32]
+@@ -165,8 +171,17 @@
+     require(known['project_id']==payload['project_id'] and known['source_id']==sid,'EXISTING_SCOPE_IDENTITY')
+     for key in ['not_before','expires_at','max_case_bytes','max_source_bytes','max_published_bytes','max_download_bytes','min_free_bytes']:
+      require(known[key]==spec[key],'EXISTING_SCOPE_CANNOT_BE_EXTENDED')
+-   source_result=self.transport('193',{'version':1,'op':'register','request_id':rid,'spec':spec,'cases_base64':raw,'selected_cases_sha256':r['selected_cases_sha256']})
+-   receipt=source_result['receipt'];require(receipt['cohort_id']==cid and receipt['selected_cases_sha256']==r['selected_cases_sha256'] and receipt['cases']==r['case_count'] and receipt['source_id']==sid and receipt['project_id']==payload['project_id'] and receipt['spec_sha256']==hashlib.sha256(canonical(spec)).hexdigest(),'SOURCE_RECEIPT_IDENTITY')
++   route = state.get('routes', {}).get(sid, 'relay')
++   saved = state['sources'].get(sid)
++   if saved:
++    receipt = saved['receipt']
++   elif route == 'direct-v1':
++    require(not known and sid in {'dicom193','dicom136','dicoma800'}, 'DIRECT_SOURCE_ROUTE')
++    receipt = self.transport.register_direct(rid, spec, r['selected_cases_sha256'])
++   else:
++    receipt = self.transport('193',{'version':1,'op':'register','request_id':rid,'spec':spec,'cases_base64':raw,'selected_cases_sha256':r['selected_cases_sha256']})['receipt']
++   require(receipt.get('transport', 'relay') == route, 'SOURCE_RECEIPT_ROUTE_MISMATCH')
++   require(receipt['cohort_id']==cid and receipt['selected_cases_sha256']==r['selected_cases_sha256'] and receipt['cases']==r['case_count'] and receipt['source_id']==sid and receipt['project_id']==payload['project_id'] and receipt['spec_sha256']==hashlib.sha256(canonical(spec)).hexdigest(),'SOURCE_RECEIPT_IDENTITY')
+    require(all(receipt[k]==spec[k] for k in ['profile','not_before','expires_at','max_case_bytes','max_source_bytes','max_published_bytes','max_download_bytes','min_free_bytes']),'SOURCE_RECEIPT_LIMITS')
+    state['sources'][sid]={'receipt':receipt,'state':'SOURCE_REGISTERED'};atomic(journal,state)
+    receipts.append(receipt)
+@@ -192,8 +207,13 @@
+   if set(sources)!=expected:return None
+   receipts=[]
+   for sid in sorted(expected):
+-   receipt=sources[sid]['receipt'];known=self.transport('193',{'version':1,'op':'status','request_id':receipt['request_id']})
+-   if known.get('receipt')!=receipt or not hasattr(self.transport,'confirmed') or not self.transport.confirmed(receipt):return None
++   receipt=sources[sid]['receipt']
++   route=state.get('routes', {}).get(sid,'relay')
++   if receipt.get('transport','relay')!=route:return None
++   if route=='relay':
++    known=self.transport('193',{'version':1,'op':'status','request_id':receipt['request_id']})
++    if known.get('receipt')!=receipt:return None
++   if not hasattr(self.transport,'confirmed') or not self.transport.confirmed(receipt):return None
+    receipts.append(receipt)
+   result={'state':'REGISTERED','cohorts':receipts,'review_required':True,'training_authorized':False,'clinical_tasks_started_by_adapter':0,'reconciled_from_signed_ack':True}
+   state.update(state='SUCCEEDED',result=result);atomic(journal,state);return result
+--- a/211/signed_delivery.py
++++ b/211/signed_delivery.py
+@@ -3,6 +3,7 @@
+ from pathlib import Path
+ from cryptography.hazmat.primitives import serialization
+ from dicom_adapter import Transport,canonical,require,atomic
++from direct_enrollment import enroll
+ 
+ def read_regular(path,limit=131072):
+  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+@@ -16,6 +17,8 @@
+   super().__init__(config)
+   self.signer=serialization.load_pem_private_key(read_regular(config['receipt_signing_key']),password=None)
+   self.target_key=serialization.load_pem_public_key(read_regular(config['target_ack_public_key']))
++ def register_direct(self,request_id,spec,selection_digest):
++  return enroll(self.signer,request_id,spec,selection_digest)
+  def prepare_target(self,receipt):
+   rid=receipt['request_id'];require(re.fullmatch('[0-9a-f]{32}',rid),'DELIVERY_REQUEST_ID')
+   envelope={'version':1,'kind':'cohort-registration','receipt':receipt}
+--- a/217/rpc_common.py
++++ b/217/rpc_common.py
+@@ -261,7 +261,10 @@
+ 
+ 
+ def validate_receipt(value, request_id, now, active=True):
+-    require(type(value) is dict and set(value) == RECEIPT_KEYS, 'RECEIPT_FIELDS')
++    require(type(value) is dict and set(value) in (RECEIPT_KEYS, RECEIPT_KEYS | {'transport'}), 'RECEIPT_FIELDS')
++    if 'transport' in value:
++        require(value['transport'] == 'direct-v1' and value.get('source_id') in {'dicom193', 'dicom136', 'dicoma800'},
++                'DIRECT_RECEIPT_SCOPE')
+     require(type(value['version']) is int and value['version'] == 1
+             and value['request_id'] == request_id, 'RECEIPT_IDENTITY')
+     identifier(value['cohort_id']); identifier(value['request_id'])
+--- a/217/rpc217.py
++++ b/217/rpc217.py
+@@ -57,10 +57,17 @@
+         require(type(cohorts) is dict and len(cohorts) <= 128, 'CLIENT_CAPACITY')
+         cid = receipt['cohort_id']
+         mapping = {'project_id': receipt['project_id'], 'source_id': receipt['source_id']}
++        if receipt.get('transport') == 'direct-v1':
++            require(type(config.get('direct_ca')) is dict and mapping['source_id'] in config['direct_ca'],
++                    'DIRECT_SOURCE_NOT_COMMISSIONED')
++            mapping.update(transport='direct-v1', spec_sha256=receipt['spec_sha256'])
+         if cid in cohorts:
+             existing = cohorts[cid]
+             require(type(existing) is dict and existing.get('project_id') == mapping['project_id']
+-                    and existing.get('source_id', 'dicom193') == mapping['source_id'], 'COHORT_MAPPING_CONFLICT')
++                    and existing.get('source_id', 'dicom193') == mapping['source_id']
++                    and existing.get('transport', 'relay') == mapping.get('transport', 'relay')
++                    and ('spec_sha256' not in mapping or existing.get('spec_sha256') == mapping['spec_sha256']),
++                    'COHORT_MAPPING_CONFLICT')
+         else:
+             require(len(cohorts) < 128, 'CLIENT_CAPACITY')
+             require(not previous or previous['phase'] not in {'INSTALLING', 'RECONCILE_REQUIRED'},

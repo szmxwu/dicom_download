@@ -10,6 +10,9 @@ requests>=2.28.0
 # DICOM文件处理
 pydicom>=2.3.0
 pynetdicom>=3.0.0
+# HTTPS 证书和研究登记签名
+cryptography>=42.0.0
+
 # Excel文件处理
 pandas>=1.5.0
 openpyxl>=3.0.10
@@ -21,6 +24,9 @@ python-engineio>=4.7.0
 # Windows 打包工具
 pyinstaller>=6.0.0
 
+# 批量命令行进度
+tqdm>=4.64.0
+
 # 环境变量管理
 python-dotenv>=1.0.0
 
@@ -30,6 +36,7 @@ Werkzeug>=2.3.0
 # NIfTI文件处理 (DICOM转换)
 nibabel>=5.1.0
 numpy>=1.21.0
+scipy>=1.10.0
 pillow>=10.0.0
 
 # 系统监控（可选，用于监控页面显示内存/CPU使用率）

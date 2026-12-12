@@ -1,0 +1,248 @@
+#!/usr/bin/python3 -I
+"""Build, send, and inspect H136 DICOM releases from H211."""
+import argparse
+import base64
+import difflib
+import gzip
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HOST = '172.17.250.136'
+PORT = 8445
+PATH = '/v1/dicom-download/releases'
+WEB_KIND = 'dicom-download-web-release-v1'
+RESEARCH_KIND = 'dicom-download-research-release-v1'
+MODULE = re.compile(r'[A-Za-z_][A-Za-z_0-9]*\.py')
+TLS = Path('/etc/research-approval/h136-direct-enrollment')
+SIGNER = Path('/etc/dicom136-release/signer.key')
+CANDIDATE_INBOX = Path('/mnt/d/Research-Inbox')
+TRUSTED_RESEARCH_SOURCE = Path('/home/ubuntu/work/python/dicom_download/src/research_export')
+LIMIT = 16 * 1024**2
+DIRS = {'src': {'.py', '.json'}, 'static': {'.css', '.js', '.png', '.svg', '.ico', '.ttf', '.woff2'},
+        'templates': {'.html'}, 'dicom_tags': {'.json'}}
+FILES = ('keywords.json', 'mr_clean_config.json', 'requirements.txt')
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+
+
+def pack(project, bundle):
+    with tempfile.NamedTemporaryFile(dir=bundle.parent) as temp:
+        with tarfile.open(fileobj=temp, mode='w:gz', format=tarfile.USTAR_FORMAT) as archive:
+            for directory, extensions in DIRS.items():
+                src = project / directory
+                if not src.is_dir() or src.is_symlink():
+                    raise ValueError('MISSING_PROJECT_DIRECTORY ' + directory)
+                for path in sorted(src.rglob('*')):
+                    name = path.relative_to(project)
+                    if any(part.startswith('.') or part == '__pycache__' for part in name.parts):
+                        continue
+                    if path.is_symlink():
+                        raise ValueError('PACKAGE_SYMLINK ' + name.as_posix())
+                    if path.is_file() and path.suffix in extensions:
+                        archive.add(path, arcname=name.as_posix(), recursive=False)
+            for name in FILES:
+                path = project / name
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError('MISSING_PROJECT_FILE ' + name)
+                archive.add(path, arcname=name, recursive=False)
+        temp.flush()
+        if not 0 < temp.tell() <= LIMIT:
+            raise ValueError('BUNDLE_SIZE_LIMIT')
+        temp.seek(0)
+        with bundle.open('xb') as output:
+            output.write(temp.read())
+    print(json.dumps({'bundle': str(bundle), 'bytes': bundle.stat().st_size}))
+
+
+def response_json(method, path, data=None, headers=None):
+    context = ssl.create_default_context(cafile=str(TLS / 'server.pem'))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(TLS / 'client.pem', TLS / 'client.key')
+    session = http.client.HTTPSConnection(HOST, PORT, context=context, timeout=18)
+    try:
+        session.request(method, path, body=data, headers=headers or {})
+        response = session.getresponse()
+        raw = response.read(8193)
+        if len(raw) > 8192:
+            raise ValueError('RESPONSE_SIZE_LIMIT')
+        if response.status == 501:
+            raise ValueError('H136_RELEASE_ENDPOINT_NOT_INSTALLED')
+        return response.status, json.loads(raw)
+    finally:
+        session.close()
+
+
+def request(method, path, data=None, headers=None):
+    status, value = response_json(method, path, data, headers)
+    print(json.dumps(value, ensure_ascii=True))
+    return int(status not in (200, 202) or value.get('ok') is not True)
+
+
+def push(path):
+    with path.open('rb') as source:
+        data = source.read(LIMIT + 1)
+    if not 0 < len(data) <= LIMIT:
+        raise ValueError('BUNDLE_SIZE_LIMIT')
+    return sign_and_push(data, WEB_KIND)
+
+
+def sign_and_push(data, kind):
+    now = int(time.time())
+    release = {'kind': kind, 'target': 'dicom136',
+               'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data), 'issued_at': now,
+               'expires_at': now + 86400}
+    with tempfile.NamedTemporaryFile() as body:
+        body.write(canonical(release))
+        body.flush()
+        signature = subprocess.check_output(['/usr/bin/openssl', 'pkeyutl', '-sign', '-inkey', str(SIGNER),
+                                            '-rawin', '-in', body.name], timeout=8)
+    envelope = {'release': release, 'signature': base64.b64encode(signature).decode()}
+    print('RELEASE_SHA256=' + release['sha256'], flush=True)
+    return request('POST', PATH, data, {'Content-Type': 'application/octet-stream',
+                                      'X-Release-Authorization': base64.b64encode(canonical(envelope)).decode()})
+
+
+def research_bundle(project, names, baseline):
+    directory = project / 'src' / 'research_export'
+    if not baseline or not names or len(names) != len(set(names)) or directory.resolve() != directory:
+        raise ValueError('RESEARCH_MODULE_SCOPE')
+    payload = {}
+    for name in sorted(names):
+        if not MODULE.fullmatch(name):
+            raise ValueError('RESEARCH_MODULE_SCOPE ' + name)
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 1024**2:
+            raise ValueError('RESEARCH_MODULE_SCOPE ' + name)
+        payload[name] = path.read_bytes()
+    return encode_research_bundle(payload, baseline)
+
+
+def encode_research_bundle(payload, baseline):
+    for name, content in payload.items():
+        if not MODULE.fullmatch(name) or not re.fullmatch('[a-f0-9]{64}', baseline.get(name, '')):
+            raise ValueError('RESEARCH_MODULE_SCOPE ' + name)
+        compile(content, name, 'exec')
+    payload = {**payload, 'manifest.json': canonical({'version': 1, 'base': {name: baseline[name] for name in payload}})}
+    if sum(map(len, payload.values())) > 3 * 1024**2:
+        raise ValueError('RESEARCH_BUNDLE_SIZE_LIMIT')
+    body = io.BytesIO()
+    with gzip.GzipFile(fileobj=body, mode='wb', mtime=0) as zipped:
+        with tarfile.open(fileobj=zipped, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            for name, content in sorted(payload.items()):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
+    if body.tell() > 1024**2:
+        raise ValueError('RESEARCH_BUNDLE_SIZE_LIMIT')
+    return body.getvalue()
+
+
+def research_baseline():
+    code, value = response_json('GET', PATH + '/research')
+    if (code != 200 or value.get('state') != 'READY' or value.get('activation') != 'CONSOLE'
+            or not isinstance(value.get('modules'), dict) or not value['modules']):
+        raise ValueError('H136_RESEARCH_CONSOLE_NOT_INSTALLED')
+    return value['modules']
+
+
+def push_research(project, names):
+    return sign_and_push(research_bundle(project.resolve(strict=True), names, research_baseline()), RESEARCH_KIND)
+
+
+def load_candidate(digest):
+    # Python isolated mode omits the script directory from sys.path.
+    directory = Path(__file__).resolve().parent
+    if directory == Path('/usr/local/sbin'):
+        directory = Path('/usr/local/libexec')
+    sys.path.insert(0, str(directory))
+    try:
+        from h136_candidate import received
+    finally:
+        sys.path.pop(0)
+    return received(CANDIDATE_INBOX, digest)
+
+
+def review_candidate(digest):
+    files = load_candidate(digest)
+    print('CANDIDATE_SHA256=' + digest)
+    for name, contents in sorted(files.items()):
+        original = TRUSTED_RESEARCH_SOURCE / name
+        before = original.read_bytes() if original.is_file() else b''
+        print(name + ' sha256=' + hashlib.sha256(contents).hexdigest())
+        if before == contents:
+            print('MATCHES_H211_SOURCE')
+        else:
+            delta = difflib.unified_diff(before.decode('utf-8', errors='backslashreplace').splitlines(keepends=True),
+                                         contents.decode('utf-8', errors='backslashreplace').splitlines(keepends=True),
+                                         '211/' + name, 'candidate/' + name)
+            for line in delta:
+                safe = ''.join(c if c in '\n\t' or c.isprintable() else ascii(c)[1:-1] for c in line)
+                print(safe, end='' if safe.endswith('\n') else '\n')
+    return 0
+
+
+def push_candidate(digest):
+    files = load_candidate(digest)
+    return sign_and_push(encode_research_bundle(files, research_baseline()), RESEARCH_KIND)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest='action', required=True)
+    builder = commands.add_parser('pack')
+    builder.add_argument('project', type=Path)
+    builder.add_argument('bundle', type=Path)
+    publisher = commands.add_parser('push')
+    publisher.add_argument('bundle', type=Path)
+    reader = commands.add_parser('status')
+    reader.add_argument('digest', nargs='?')
+    research = commands.add_parser('push-research')
+    research.add_argument('project', type=Path)
+    research.add_argument('modules', nargs='+')
+    research_status = commands.add_parser('status-research')
+    research_status.add_argument('digest', nargs='?')
+    commands.add_parser('review-candidate').add_argument('digest')
+    commands.add_parser('push-candidate').add_argument('digest')
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.action == 'pack':
+        pack(args.project, args.bundle)
+        return 0
+    if os.geteuid() != 0:
+        raise ValueError('H211_ROOT_REQUIRED')
+    if args.action == 'push':
+        return push(args.bundle)
+    if args.action == 'push-research':
+        return push_research(args.project, args.modules)
+    if args.action == 'review-candidate':
+        return review_candidate(args.digest)
+    if args.action == 'push-candidate':
+        return push_candidate(args.digest)
+    if args.digest and not re.fullmatch('[a-f0-9]{64}', args.digest):
+        raise ValueError('INVALID_RELEASE_SHA256')
+    prefix = PATH + ('/research' if args.action == 'status-research' else '')
+    return request('GET', prefix + ('/' + args.digest if args.digest else ''))
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
+        print('ERROR=' + str(error), file=sys.stderr)
+        sys.exit(1)
+    except SyntaxError:
+        print('ERROR=INVALID_PYTHON_SOURCE', file=sys.stderr)
+        sys.exit(1)

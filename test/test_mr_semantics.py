@@ -36,6 +36,135 @@ def row(**values):
     return result
 
 
+def test_generic_fs_preserves_intent_without_guessing_method(cfg):
+    sag = row(ProtocolName='eeT2W_TSE_sag', SeriesDescription='eeT2W_TSE_sag',
+              ScanningSequence='SE', ScanOptions='FS', RepetitionTime=3000, EchoTime=60)
+    for source in (sag, dict(sag, ScanOptions='', ProtocolName='t2_tse_fs')):
+        attrs = fat_attributes(source, cfg)
+        assert attrs['nominal_fat_signal_removed']['value'] is True
+        assert attrs['fat_suppression_method']['value'] == 'UNKNOWN'
+    for method, source in (
+        ('STIR', dict(sag, ScanningSequence=['SE', 'IR'], InversionTime=160, MagneticFieldStrength=1.5)),
+        ('SPAIR', dict(sag, ProtocolName='t2_tse_spair')),
+        ('SPECTRAL', dict(sag, SpectrallySelectedSuppression='FAT')),
+    ):
+        attrs = fat_attributes(source, cfg)
+        assert attrs['nominal_fat_signal_removed']['value'] is True
+        assert attrs['fat_suppression_method']['value'] == method
+    opposed = fat_attributes(dict(sag, SeriesDescription='out_phase'), cfg)
+    assert opposed['nominal_fat_signal_removed']['status'] == 'conflict'
+    assert fat_attributes(dict(sag, ScanOptions='OTHER'), cfg)['nominal_fat_signal_removed']['status'] == 'unknown'
+
+
+def test_multiva_btfe_cor_requires_balanced_protocol_fingerprint(cfg):
+    source = row(ProtocolName='eBTFE COR', SeriesDescription='eBTFE COR',
+                 Manufacturer='Philips', ManufacturerModelName='Multiva',
+                 MagneticFieldStrength=1.5, MRAcquisitionType='2D',
+                 RepetitionTime=4.04, EchoTime=2.02, FlipAngle=90, SequenceVariant='SK',
+                 ImageType=['ORIGINAL', 'PRIMARY', 'M_FFE', 'M', 'FFE'])
+    examples = [source, dict(source, ProtocolName='BTFE COR', SeriesDescription='BTFE COR')]
+    exceptions = [dict(source, EchoTime=3.0), dict(source, ManufacturerModelName='Achieva'),
+                  dict(source, ProtocolName='BTFE_DYN'), dict(source, ScanningSequence='SE'),
+                  dict(source, MRAcquisitionType='3D'), dict(source, SteadyStatePulseSequence='NONE')]
+    processed = process_mri_dataframe(pd.DataFrame([*examples, *exceptions]), cfg)
+    assert processed.sequenceClass.iloc[:2].eq('GRE_STEADY_STATE').all()
+    assert processed.sequenceFamily.iloc[:2].eq('steady_state').all()
+    assert not processed.sequenceClass.iloc[2:].eq('GRE_STEADY_STATE').any()
+    assert build_semantics(processed.iloc[0], cfg)['contrast_weighting']['value'] == 'UNKNOWN'
+
+
+def test_philips_dual_ffe_distinguishes_phase_without_broad_ss_override(cfg):
+    base = row(ProtocolName='dual_FFE_BH', SeriesDescription='dual_FFE_BH',
+               Manufacturer='Philips', ManufacturerModelName='Multiva',
+               MagneticFieldStrength=1.5, MRAcquisitionType='2D', RepetitionTime=125,
+               EchoTime=2.303, SequenceVariant='SS', ScanOptions='SP',
+               ImageType=['ORIGINAL', 'PRIMARY', 'M_FFE', 'M', 'FFE'])
+    sources = [
+        base, dict(base, EchoTime=4.604),
+        dict(base, EchoTime=2.302),
+        dict(base, Manufacturer='Philips Medical Systems', ManufacturerModelName='Achieva', EchoTime=2.302),
+        dict(base, MagneticFieldStrength=3), dict(base, EchoTime=3.3),
+        dict(base, EchoTime=''), dict(base, ManufacturerModelName='Ingenia'),
+        dict(base, SteadyStatePulseSequence='FREE_PRECESSION'),
+        dict(base, mr_heterogeneous=True), dict(base, mr_index_status='incomplete'),
+        dict(base, ImageType=['DERIVED', 'PRIMARY', 'M_FFE', 'M', 'FFE']),
+        dict(base, SeriesDescription='unrelated_ffe'),
+    ]
+    cleaned = process_mri_dataframe(pd.DataFrame(sources), cfg)
+    assert cleaned.sequenceClass.tolist()[:3] == ['T1_GRE_OUTPHASE', 'T1_GRE_INPHASE', 'T1_GRE_OUTPHASE']
+    assert not cleaned.sequenceClass.iloc[3:].str.endswith(('INPHASE', 'OUTPHASE')).any()
+    for source, phase in zip(sources, ['OPPOSED_PHASE', 'IN_PHASE', 'OPPOSED_PHASE']):
+        attrs = build_semantics(source, cfg)
+        assert attrs['contrast_weighting']['value'] == 'T1'
+        assert attrs['water_fat_component']['value'] == phase
+        assert attrs['water_fat_component']['status'] == 'inferred'
+        assert attrs['nominal_fat_signal_removed']['value'] is False
+    assert cleaned.sequenceClass.iloc[3:5].eq('T1_GRE_STEADY_STATE').all()
+
+
+def test_multiva_dwi_requires_complete_geometry_matched_triplet(cfg):
+    base = row(Manufacturer='Philips', ManufacturerModelName='Multiva', MRAcquisitionType='2D',
+               MagneticFieldStrength=1.5, RepetitionTime=2048, EchoTime=70, EchoTrainLength=49,
+               ScanningSequence='SE', SequenceVariant='SK', ScanOptions='FS', FlipAngle=90,
+               ImageType=['ORIGINAL', 'PRIMARY', 'M_SE', 'M', 'SE'],
+               PixelSpacing=[0.85, 0.85], SpacingBetweenSlices=4, TotalFilesInSeries=28)
+    triplet = [dict(base, ProtocolName=name, SeriesDescription=name, SeriesInstanceUID=f'1.2.3.{i}')
+               for i, name in enumerate(('s0', 's50', 's800'), 1)]
+    clean = lambda rows: process_mri_dataframe(pd.DataFrame(rows), cfg).sequenceClass
+    assert clean(triplet).tolist() == ['DWI'] * 3
+    assert clean(triplet[:2]).tolist() == ['UNKNOWN'] * 2
+    for conflicting in [
+        dict(ImagePositionPatient=[0, 0, 5]), dict(StudyInstanceUID='1.2.8'),
+        dict(InversionTime=160), dict(ManufacturerModelName='Achieva'),
+        dict(SeriesInstanceUID=triplet[0]['SeriesInstanceUID']),
+        dict(b_value=601), dict(PixelSpacing=None),
+    ]:
+        assert clean([*triplet[:2], {**triplet[-1], **conflicting}]).iloc[0] == 'UNKNOWN'
+
+
+def test_knee_t2_fs_flags_review_without_changing_sequence_class(cfg):
+    t2 = row(BodyPartExamined='KNEE', ProtocolName='t2_tse_fs', SeriesDescription='t2_tse_fs',
+             ImageType=['ORIGINAL', 'PRIMARY', 'M'], ScanningSequence='SE', EchoTrainLength=10,
+             RepetitionTime=3500, EchoTime=90, ScanOptions=['FS'])
+    candidates = [
+        t2,
+        dict(t2, BodyPartExamined='SHOULDER'),
+        dict(t2, ProtocolName='pd_tse_fs', SeriesDescription='pd_tse_fs', EchoTime=35),
+        dict(t2, ProtocolName='t2_tse', SeriesDescription='t2_tse', ScanOptions=[]),
+        dict(t2, BodyPartExamined=''),
+    ]
+    result = process_mri_dataframe(pd.DataFrame(candidates), cfg)
+    assert result.sequenceClass.tolist() == ['T2_TSE', 'T2_TSE', 'PD_TSE', 'T2_TSE', 'T2_TSE']
+    assert result.protocolReviewReason.tolist() == ['knee_t2_fs_atypical', '', '', '', '']
+    assert build_v2_dataframe(result).protocolReviewReason.tolist() == result.protocolReviewReason.tolist()
+
+
+@pytest.mark.parametrize('encoding', [list, str, lambda values: '\\'.join(values)])
+def test_adc_image_type_overrides_diffusion_protocol_name(cfg, encoding):
+    original = row(
+        ProtocolName='dDWI_b0/800', SeriesDescription='dDWI_b0/800',
+        ScanningSequence='RM', RepetitionTime=4124.4, EchoTime=62.268,
+    )
+    candidates = [
+        dict(original, ImageType=encoding(['ORIGINAL', 'PRIMARY', 'ADC_UNSPECIFIED', 'ADC', 'UNSPECIFIED'])),
+        dict(original, ImageType=encoding(['ORIGINAL', 'PRIMARY', 'ADC_UNSPECIFIED', 'M', 'DIFFUSION'])),
+    ]
+    result = process_mri_dataframe(pd.DataFrame(candidates), cfg)
+    assert result.sequenceClass.tolist() == ['ADC', 'DWI']
+
+
+def test_dark_fluid_long_ti_is_flair_without_explicit_ir_token(cfg):
+    long_ti = row(ProtocolName='t2_tse_dark-fluid_tra', SeriesDescription='t2_tse_dark-fluid_tra',
+                  MRAcquisitionType='2D', ScanningSequence='SE', MagneticFieldStrength=1.5,
+                  RepetitionTime=9000, EchoTime=97, InversionTime=2500, EchoTrainLength=17)
+    short_ti = dict(long_ti, ProtocolName='t1_tse_dark-fluid_tra', SeriesDescription='t1_tse_dark-fluid_tra',
+                    RepetitionTime=2000, EchoTime=14, InversionTime=900)
+    plain_t2 = dict(long_ti, ProtocolName='t2_tse_tra', SeriesDescription='t2_tse_tra')
+    description_only = dict(long_ti, ProtocolName='Brain Routine')
+    result = process_mri_dataframe(pd.DataFrame([long_ti, short_ti, plain_t2, description_only]), cfg)
+    assert result.sequenceClass.tolist() == ['T2_FLAIR', 'T1_TSE', 'T2_TSE', 'T2_FLAIR']
+
+
 @pytest.mark.parametrize('encoding', [lambda x: x, lambda x: MultiValue(str, x), json.dumps, str,
                                             lambda x: '\\'.join(x)])
 def test_multivalue_encodings_equivalent(encoding, cfg):
