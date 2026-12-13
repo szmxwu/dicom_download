@@ -87,6 +87,11 @@ class LegacySource:
   if capture_request is not None:
    if not self.local or profile!='nifti-v1':raise CohortDenied('CT_CAPTURE_SCOPE')
    payload['research_ct_capture']=capture_request
+  else:
+   payload['options']['research_volumes']=True
+  # An older Web version silently ignores unknown options. Never submit to it.
+  if self.json('/api/queue/status').get('research_volume_version')!=1:
+   raise CohortDenied('SOURCE_VOLUME_POLICY_UNAVAILABLE')
   row=self.json('/api/process/single',payload)
   task=row.get('task_id','')
   if not isinstance(task,str) or not re.fullmatch(r'[0-9a-f-]{32,36}',task):raise CohortDenied('SOURCE_JOB_ID')
@@ -245,12 +250,19 @@ def mark_archive_auxiliaries(archive, members, extracted):
             entry['mr_auxiliary'] = parents[parent]
 
 
+# This worker is deployed independently of the Web converter. Older completed
+# tasks may still contain overlays or unassigned MR planes in a resumed ZIP.
+_OLD_MR_STACK = re.compile(r'mr_\d{4,}_(?:part|stack)\.(?:nii(?:\.gz)?|npz)', re.I)
+_OVERLAY = re.compile(r'(?:^|_)roi\d*(?:_preview)?\.(?:nii(?:\.gz)?|npz|png)$', re.I)
+
+
 def extract_research_files(archive,target,limit,*,capture_site=None,mark_mr=False):
  """Extract only supported research formats; metadata JSON/DICOM remain private in the source ZIP."""
  target=Path(target);target.mkdir(mode=0o700,parents=True,exist_ok=False);files=[];extracted=[];total=0
  with zipfile.ZipFile(archive) as z:
   members=z.infolist()
   if len(members)>20000 or len({m.filename for m in members})!=len(members):raise CohortDenied('ARCHIVE_ENTRY_LIMIT')
+  mixed={p.parent for p in (PurePosixPath(m.filename) for m in members) if _OLD_MR_STACK.fullmatch(p.name)}
   if capture_site is not None:
    from . import ct_capture_bridge
    scope, settings = capture_site
@@ -261,6 +273,7 @@ def extract_research_files(archive,target,limit,*,capture_site=None,mark_mr=Fals
    p=Path(m.filename);mode=m.external_attr>>16
    if p.is_absolute() or '..' in p.parts or '\\' in m.filename or '\x00' in m.filename or stat.S_ISLNK(mode) or (stat.S_IFMT(mode) not in [0,stat.S_IFREG,stat.S_IFDIR]):raise CohortDenied('ARCHIVE_PATH')
    if m.is_dir():continue
+   if p.parent in mixed or _OVERLAY.search(p.name):continue
    suffix=next((s for s in EXTENSIONS if m.filename.endswith(s)),None)
    if suffix is None:continue
    total+=m.file_size
@@ -286,5 +299,6 @@ def extract_research_files(archive,target,limit,*,capture_site=None,mark_mr=Fals
    files.append(entry)
    if mark_mr:extracted.append((m,suffix,entry))
   if mark_mr:mark_archive_auxiliaries(z,members,extracted)
- if not files:raise CohortDenied('NO_RESEARCH_ARTIFACTS')
+ if not any(f['path'].endswith(('.nii.gz','.nii','.npz')) for f in files):
+  raise CohortDenied('NO_RESEARCH_ARTIFACTS')
  return files

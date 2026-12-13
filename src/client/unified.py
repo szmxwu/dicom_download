@@ -13,6 +13,7 @@ import time
 import shutil
 import threading
 import zipfile
+import tempfile
 from queue import Queue, Empty, Full
 import pandas as pd
 import pydicom
@@ -20,15 +21,18 @@ import re
 import sys
 import logging
 import hashlib
-import socket
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Callable, Any, Tuple
+from typing import Dict, List, Optional
 from types import SimpleNamespace
-from src.core.constants import get_derived_keywords, match_derived_keyword, is_derived_series, is_non_image_modality
+from src.client.retrieval import (
+    MAX_REPAIR_PER_DOWNLOAD, MAX_REPAIR_PER_SERIES, EmptyCC00, PatientFind, PatientMove,
+    Received, RepairableMoveError, RetrievalError, StoreReceiver, find_matches,
+    instance_index, move_identifier, patient_key, repair_plan, uid as checked_uid,
+)
+from src.core.constants import is_overlay_output, get_derived_keywords, is_derived_series, is_non_image_modality
 from src.core.metadata import extract_dicom_metadata as extract_dicom_metadata_impl
 from src.core.mr_index import representative_metadata, attach_mr_index
-from src.core.organize import organize_dicom_files as organize_dicom_files_impl
+from src.core.organize import IncompleteSeries, organize_dicom_files as organize_dicom_files_impl
 from src.core.organize import process_single_series as process_single_series_impl
 from src.core.convert import convert_dicom_to_nifti as convert_dicom_to_nifti_impl
 from src.core.convert import convert_to_npz as convert_to_npz_impl
@@ -54,7 +58,7 @@ from src.utils.memory import (
     estimate_workflow_memory_gb,
     heavy_processing_slot,
 )
-from pynetdicom import AE, evt, AllStoragePresentationContexts
+from pynetdicom import AE, evt, AllStoragePresentationContexts, build_context
 from pynetdicom.sop_class import (
     StudyRootQueryRetrieveInformationModelFind,
     StudyRootQueryRetrieveInformationModelMove
@@ -136,6 +140,16 @@ class DownloadStats:
     total_series: int = 0
     completed_series: int = 0
     failed_series: int = 0
+    filtered_series: int = 0
+    volume_exclusions: Dict[str, int] = field(default_factory=dict)
+    stored_instances: int = 0
+    filtered_instances: int = 0
+    index_excluded_instances: int = 0
+    index_excluded_series: int = 0
+    patient_root_instances: int = 0
+    retried_series: int = 0
+    repaired_series: int = 0
+    unattempted_series: int = 0
     total_bytes: int = 0
     start_time: float = field(default_factory=time.time)
     errors: List[Dict] = field(default_factory=list)
@@ -146,6 +160,16 @@ class DownloadStats:
             'total_series': self.total_series,
             'completed_series': self.completed_series,
             'failed_series': self.failed_series,
+            'filtered_series': self.filtered_series,
+            'volume_exclusions': dict(self.volume_exclusions),
+            'stored_instances': self.stored_instances,
+            'filtered_instances': self.filtered_instances,
+            'index_excluded_instances': self.index_excluded_instances,
+            'index_excluded_series': self.index_excluded_series,
+            'patient_root_instances': self.patient_root_instances,
+            'retried_series': self.retried_series,
+            'repaired_series': self.repaired_series,
+            'unattempted_series': self.unattempted_series,
             'total_mb': self.total_bytes / (1024 * 1024),
             'elapsed_sec': elapsed,
             'speed_mbps': (self.total_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0
@@ -161,14 +185,20 @@ class AssociationManager:
         self.assoc = None
         self.retry_count = 0
 
-    def connect(self, max_retries: int = 3, base_delay: float = 2.0) -> bool:
+    def connect(self, max_retries: int = 3, base_delay: float = 2.0, *, repair=False) -> bool:
         """P0: 带指数退避的连接重试"""
         for attempt in range(max_retries):
             try:
+                # Keep the normal negotiation unchanged. Some archives reject
+                # extra contexts, so the second connection attempt uses defaults.
+                contexts = {}
+                if repair and attempt == 0:
+                    contexts['contexts'] = list(self.ae.requested_contexts) + [
+                        build_context(PatientFind), build_context(PatientMove)]
                 self.assoc = self.ae.associate(
                     self.pacs_config['PACS_IP'],
                     self.pacs_config['PACS_PORT'],
-                    ae_title=self.pacs_config['CALLED_AET']
+                    ae_title=self.pacs_config['CALLED_AET'], **contexts
                 )
                 if self.assoc.is_established:
                     self.retry_count = attempt + 1
@@ -199,7 +229,7 @@ class AssociationManager:
             except Exception as e:
                 logger.warning(f"Error releasing association: {e}")
 
-    def reconnect(self, max_retries: int = 3, base_delay: float = 2.0):
+    def reconnect(self, max_retries: int = 3, base_delay: float = 2.0, *, repair=False):
         """P0: 在关联断开时重新建立连接（用于 C-MOVE 过程中关联意外断开）"""
         if self.assoc and self.assoc.is_established:
             try:
@@ -208,7 +238,7 @@ class AssociationManager:
                 pass
         self.assoc = None
         logger.info("🔄 Rebuilding PACS association for C-MOVE retry...")
-        return self.connect(max_retries=max_retries, base_delay=base_delay)
+        return self.connect(max_retries=max_retries, base_delay=base_delay, repair=repair)
 
 
 def _safe_thread_join(thread, timeout=None):
@@ -283,47 +313,6 @@ def compute_file_checksum(filepath: str, algorithm: str = 'md5') -> Optional[str
         return None
 
 
-class FailedSeriesTracker:
-    """P0: 失败序列追踪器，支持重试"""
-
-    def __init__(self):
-        self.failed: Dict[str, Dict] = {}
-        self._lock = threading.Lock()
-
-    def add(self, series_uid: str, series_info: Dict, error: Exception):
-        with self._lock:
-            if series_uid not in self.failed:
-                self.failed[series_uid] = {
-                    'info': series_info,
-                    'error': str(error),
-                    'timestamp': time.time(),
-                    'retry_count': 0
-                }
-            else:
-                self.failed[series_uid]['retry_count'] += 1
-                self.failed[series_uid]['error'] = str(error)
-                self.failed[series_uid]['timestamp'] = time.time()
-
-    def should_retry(self, series_uid: str, max_retries: int = 2) -> bool:
-        with self._lock:
-            if series_uid not in self.failed:
-                return False
-            return self.failed[series_uid]['retry_count'] < max_retries
-
-    def get_retryable_series(self, max_retries: int = 2) -> List[Tuple[str, Dict]]:
-        with self._lock:
-            return [(uid, info['info']) for uid, info in self.failed.items()
-                    if info['retry_count'] < max_retries]
-
-    def get_summary(self) -> Dict:
-        with self._lock:
-            return {
-                'total_failed': len(self.failed),
-                'retryable': sum(1 for info in self.failed.values() if info['retry_count'] < 2),
-                'permanent_failures': [uid for uid, info in self.failed.items() if info['retry_count'] >= 2]
-            }
-
-
 def get_base_path():
     """获取程序运行时的根目录路径，兼容 PyInstaller 打包"""
     if hasattr(sys, '_MEIPASS'):
@@ -381,13 +370,10 @@ class DICOMDownloadClient:
 
         # P0: 下载统计信息
         self.download_stats = DownloadStats()
-        # P0: 失败序列追踪器
-        self.failed_series_tracker = FailedSeriesTracker()
-        # P1: AE使用锁（防止多线程并发使用同一个AE）
-        self._ae_lock = threading.Lock()
+        self._retrieved_folders = {}
+        self._retrieval_error = None
         # P3: 下载文件校验和缓存 {filepath: checksum}
         self._checksum_cache: Dict[str, str] = {}
-        self._checksum_lock = threading.Lock()
 
     # 类级别的C-MOVE锁：防止多个实例同时启动C-STORE SCP导致端口冲突
     # C-MOVE协议要求客户端启动SCP服务器接收图像，固定端口无法支持并发
@@ -500,6 +486,9 @@ class DICOMDownloadClient:
         # 旧实现只记录一次，水位配置错误时任务会静默等待数小时（K17）。
         last_wait_log = None
         while free < low:
+            cancel = getattr(self, 'memory_cancel_check', None)
+            if cancel and cancel():
+                raise InterruptedError('Disk wait cancelled')
             now = time.monotonic()
             if last_wait_log is None or now - last_wait_log >= 300:
                 try:
@@ -579,7 +568,6 @@ class DICOMDownloadClient:
         """
         series_metadata = []
 
-
         # P1: 使用上下文管理器确保连接释放，P0: 带重试机制
         try:
             with AssociationManager(self.ae, self.pacs_config) as assoc:
@@ -591,21 +579,25 @@ class DICOMDownloadClient:
                 study_ds.PatientID = ""
                 study_ds.PatientName = ""
                 study_ds.StudyDate = ""
+                study_ds.NumberOfStudyRelatedSeries = ""
 
                 logger.info(f"🔍 Query AccessionNumber: {accession_number}")
-                responses = assoc.send_c_find(study_ds, StudyRootQueryRetrieveInformationModelFind)
-
                 studies = {}
-                for (status, identifier) in responses:
-                    if status and status.Status in [0xFF00, 0xFF01]:
-                        if identifier and hasattr(identifier, 'StudyInstanceUID'):
-                            study_uid = str(identifier.StudyInstanceUID)
-                            studies[study_uid] = {
-                                'PatientID': str(identifier.PatientID) if hasattr(identifier, 'PatientID') else '',
-                                'PatientName': str(identifier.PatientName) if hasattr(identifier, 'PatientName') else '',
-                                'StudyDate': str(identifier.StudyDate) if hasattr(identifier, 'StudyDate') else '',
-                                'AccessionNumber': accession_number
-                            }
+                reported_counts = {}
+                for identifier in find_matches(assoc, study_ds, 'StudyInstanceUID'):
+                    study_uid = checked_uid(identifier.StudyInstanceUID)
+                    count = int(getattr(identifier, 'NumberOfStudyRelatedSeries', None) or 0)
+                    if count > 0 and reported_counts.setdefault(study_uid, count) != count:
+                        raise RetrievalError('C-FIND conflicting study series counts')
+                    patient_id = str(getattr(identifier, 'PatientID', '') or '').strip()
+                    if study_uid in studies and studies[study_uid]['PatientID'] != patient_id:
+                        patient_id = ''  # Ambiguous Patient Root. Keep Study Root only.
+                    studies[study_uid] = {
+                        'PatientID': patient_id,
+                        'PatientName': str(getattr(identifier, 'PatientName', '')),
+                        'StudyDate': str(getattr(identifier, 'StudyDate', '')),
+                        'AccessionNumber': accession_number
+                    }
 
                 if not studies:
                     logger.warning(f"⚠️  Can't Find AccessionNumber: {accession_number}")
@@ -626,68 +618,80 @@ class DICOMDownloadClient:
                     # 避免历史上为这两个字段再做 N 次逐序列 C-FIND（N+1 问题）
                     series_ds.NumberOfSeriesRelatedInstances = ""
 
-                    responses = assoc.send_c_find(series_ds, StudyRootQueryRetrieveInformationModelFind)
+                    raw_series = set()
+                    for identifier in find_matches(assoc, series_ds, 'SeriesInstanceUID'):
+                        series_uid = checked_uid(identifier.SeriesInstanceUID)
+                        raw_series.add(series_uid)
+                        series_modality = str(identifier.Modality) if hasattr(identifier, 'Modality') else ''
+                        series_desc = str(identifier.SeriesDescription) if hasattr(identifier, 'SeriesDescription') else ''
 
-                    for (status, identifier) in responses:
-                        if status and status.Status in [0xFF00, 0xFF01]:
-                            if identifier and hasattr(identifier, 'SeriesInstanceUID'):
-                                series_modality = str(identifier.Modality) if hasattr(identifier, 'Modality') else ''
-                                series_desc = str(identifier.SeriesDescription) if hasattr(identifier, 'SeriesDescription') else ''
+                        # 非图像模态（PR/KO/SR 等）：无像素数据、无法转换，
+                        # 无条件过滤，与 exclude_derived 开关无关
+                        if is_non_image_modality(series_modality):
+                            logger.info(f"   🚫 Filtered non-image series (modality={series_modality}): {series_desc}")
+                            continue
 
-                                # 非图像模态（PR/KO/SR 等）：无像素数据、无法转换，
-                                # 无条件过滤，与 exclude_derived 开关无关
-                                if is_non_image_modality(series_modality):
-                                    logger.info(f"   🚫 Filtered non-image series (modality={series_modality}): {series_desc}")
-                                    continue
+                        # Modality 过滤
+                        if modality_filter:
+                            # 支持逗号分隔的多个模态，如 "MR,CT"
+                            # 自动展开同义词组，解决 PACS 命名不规范问题
+                            from src.core.constants import expand_modality_filter
+                            allowed_modalities = expand_modality_filter(modality_filter)
+                            if series_modality.upper() not in allowed_modalities:
+                                continue
 
-                                # Modality 过滤
-                                if modality_filter:
-                                    # 支持逗号分隔的多个模态，如 "MR,CT"
-                                    # 自动展开同义词组，解决 PACS 命名不规范问题
-                                    from src.core.constants import expand_modality_filter
-                                    allowed_modalities = expand_modality_filter(modality_filter)
-                                    if series_modality.upper() not in allowed_modalities:
-                                        continue
+                        # 过滤衍生序列：ImageType DERIVED 或 SeriesDescription 命中关键词
+                        # （统一判定逻辑见 constants.is_derived_series，接收端逐实例复核）
+                        if exclude_derived:
+                            is_derived, derived_reason = is_derived_series(
+                                series_desc, getattr(identifier, 'ImageType', None),
+                                keywords=derived_keywords,
+                                modality=series_modality
+                            )
+                            # One SERIES response can describe a secondary capture
+                            # or omit the private Siemens mosaic marker. Verify MR
+                            # instance-only verdicts after C-STORE.
+                            if is_derived and not (
+                                derived_reason.startswith('ImageType=')
+                                and series_modality.upper() in ('MR', 'MRI')
+                                and (getattr(self, 'research_volumes', False)
+                                     or str(getattr(identifier, 'NumberOfSeriesRelatedInstances', '')) != '1')
+                            ):
+                                logger.info(f"   🚫 Filtered derived series ({derived_reason}): {series_desc}")
+                                continue
 
-                                # 过滤衍生序列：ImageType DERIVED 或 SeriesDescription 命中关键词
-                                # （统一判定逻辑见 constants.is_derived_series，接收端首文件也用同一套）
-                                if exclude_derived:
-                                    is_derived, derived_reason = is_derived_series(
-                                        series_desc, getattr(identifier, 'ImageType', None),
-                                        keywords=derived_keywords,
-                                        modality=series_modality
-                                    )
-                                    if is_derived:
-                                        logger.info(f"   🚫 Filtered derived series ({derived_reason}): {series_desc}")
-                                        continue
-
-                                # 同一次 C-FIND 返回的 SERIES 级属性：实例数与层厚
+                        # 同一次 C-FIND 返回的 SERIES 级属性：实例数与层厚
+                        instance_count = 0
+                        slice_thickness = None
+                        if hasattr(identifier, 'NumberOfSeriesRelatedInstances'):
+                            try:
+                                instance_count = int(identifier.NumberOfSeriesRelatedInstances)
+                            except (ValueError, TypeError):
                                 instance_count = 0
+                        if hasattr(identifier, 'SliceThickness'):
+                            try:
+                                st = identifier.SliceThickness
+                                if st is not None and str(st).strip():
+                                    slice_thickness = float(st)
+                            except (ValueError, TypeError):
                                 slice_thickness = None
-                                if hasattr(identifier, 'NumberOfSeriesRelatedInstances'):
-                                    try:
-                                        instance_count = int(identifier.NumberOfSeriesRelatedInstances)
-                                    except (ValueError, TypeError):
-                                        instance_count = 0
-                                if hasattr(identifier, 'SliceThickness'):
-                                    try:
-                                        st = identifier.SliceThickness
-                                        if st is not None and str(st).strip():
-                                            slice_thickness = float(st)
-                                    except (ValueError, TypeError):
-                                        slice_thickness = None
 
-                                series_info = dict(study_info)
-                                series_info.update({
-                                    'StudyInstanceUID': study_uid,
-                                    'SeriesInstanceUID': str(identifier.SeriesInstanceUID),
-                                    'SeriesNumber': str(identifier.SeriesNumber) if hasattr(identifier, 'SeriesNumber') else '0',
-                                    'SeriesDescription': series_desc if series_desc else 'Unknown',
-                                    'Modality': series_modality,
-                                    'NumberOfSeriesRelatedInstances': instance_count,
-                                    'SliceThickness': slice_thickness
-                                })
-                                series_metadata.append(series_info)
+                        series_info = dict(study_info)
+                        series_info.update({
+                            'StudyInstanceUID': study_uid,
+                            'SeriesInstanceUID': series_uid,
+                            'SeriesNumber': str(identifier.SeriesNumber) if hasattr(identifier, 'SeriesNumber') else '0',
+                            'SeriesDescription': series_desc if series_desc else 'Unknown',
+                            'Modality': series_modality,
+                            'NumberOfSeriesRelatedInstances': instance_count,
+                            'SliceThickness': slice_thickness
+                        })
+                        series_metadata.append(series_info)
+
+                    # Compare distinct identities before filtering out PR, scouts etc.
+                    reported = reported_counts.get(study_uid)
+                    if reported and len(raw_series) != reported:
+                        raise RetrievalError(f'C-FIND SERIES incomplete (study={reported}, series={len(raw_series)})')
 
                 # 应用最小文件数与层厚过滤（定位像）
                 # 注意：只对3D模态（CT/MR等）应用此过滤，2D模态（DX/DR等）跳过
@@ -708,7 +712,8 @@ class DICOMDownloadClient:
                         slice_thickness = series_info.get('SliceThickness')
 
                         # 只有当SliceThickness明确存在且无效(<=0)时才过滤（通常是定位像/Scout/Topogram）
-                        if slice_thickness is not None and slice_thickness <= 0:
+                        if (slice_thickness is not None and slice_thickness <= 0
+                                and series_modality not in {'MR', 'MRI'}):
                             logger.info(f"   🚫 Filtered out Series {series_info.get('SeriesNumber')} ({series_info.get('SeriesDescription')}): "
                                   f"SliceThickness={slice_thickness} (likely a scout/localizer)")
                             continue
@@ -726,20 +731,21 @@ class DICOMDownloadClient:
                 # C-MOVE 两次、on_series_downloaded 回调两次——第二次 organize 命中
                 # 第一次写入的 metadata 缓存，曾触发 UnboundLocalError 并覆盖掉
                 # 第一次的成功结果（2026-10-09 M26052802565：Series 401/402 各重复一次）。
-                seen_uids = set()
-                deduped_metadata = []
-                for series_info in series_metadata:
-                    uid = str(series_info.get('SeriesInstanceUID') or '').strip()
-                    if uid and uid in seen_uids:
-                        logger.warning(
-                            f"   ⚠️  Duplicate series entry dropped: Series {series_info.get('SeriesNumber')} "
-                            f"({series_info.get('SeriesDescription')}), UID ...{uid[-24:]}"
-                        )
+                by_uid = {}
+                for info in series_metadata:
+                    key = info['SeriesInstanceUID']
+                    previous = by_uid.get(key)
+                    if previous is None:
+                        by_uid[key] = info
                         continue
-                    if uid:
-                        seen_uids.add(uid)
-                    deduped_metadata.append(series_info)
-                series_metadata = deduped_metadata
+                    old = previous['NumberOfSeriesRelatedInstances']
+                    new = info['NumberOfSeriesRelatedInstances']
+                    if (previous['StudyInstanceUID'] != info['StudyInstanceUID']
+                            or (old and new and old != new)):
+                        raise RetrievalError('C-FIND conflicting duplicate series')
+                    previous['NumberOfSeriesRelatedInstances'] = old or new
+                    logger.warning('Duplicate C-FIND series entry dropped')
+                series_metadata = list(by_uid.values())
 
                 logger.info(f"📊 Find {len(series_metadata)} Series (after filtering)")
                 if modality_filter:
@@ -751,593 +757,294 @@ class DICOMDownloadClient:
                 if exclude_derived:
                     logger.debug(f"   (Derived series filtered by keywords: {derived_keywords if derived_keywords is not None else get_derived_keywords()})")
 
-        except ConnectionError as e:
-            logger.error(f"❌ Failed to establish PACS connection: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"❌ Query metadata failed: {e}", exc_info=True)
+        except RetrievalError:
+            raise
+        except Exception as exc:
+            raise RetrievalError(f'PACS query failed ({type(exc).__name__})') from exc
 
         return series_metadata
     
+    def _retrieve_series(self, manager, receiver, series, output_path, folder, repair_budget):
+        """At most two SERIES moves, then bounded, explicitly indexed IMAGE repair."""
+        count = int(series.get('NumberOfSeriesRelatedInstances') or 0)
+        index = None
+        timeout = self._get_series_cmove_timeout(series)
+        cancel = self.memory_cancel_check
+
+        def association(fresh=False, repair=False):
+            if cancel and cancel():
+                raise InterruptedError('Retrieval cancelled')
+            if fresh or not manager.assoc or not manager.assoc.is_established:
+                if not manager.reconnect(max_retries=2, repair=repair):
+                    raise ConnectionError('PACS reconnect failed')
+            assoc = manager.assoc
+            assoc.dimse_timeout = timeout
+            assoc.network_timeout = min(timeout + 30, self._cmove_base_timeouts['maximum'])
+            return assoc
+
+        def move(request, model=StudyRootQueryRetrieveInformationModelMove):
+            receiver.move(association(), self.pacs_config['CALLING_AET'],
+                          model, request, received)
+
+        # Never delete or merge a previous attempt or a pre-existing study directory.
+        # Each attempt owns its private staging area until verification has passed.
+        empty_cc00 = True
+        for attempt in range(2):
+            if attempt:
+                self.download_stats.retried_series += 1
+            stage = tempfile.mkdtemp(prefix='.receiving-', dir=output_path)
+            received = Received(stage)
+            try:
+                try:
+                    assoc = association(fresh=bool(attempt))
+                    if count <= 0 and index is None:
+                        index = instance_index(assoc, series)
+                        count = len(index)
+                    move(move_identifier(series))
+                    received.verify(count, index)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    empty_cc00 = (empty_cc00 and isinstance(exc, EmptyCC00) and not received.errors
+                                  and not received.stored and not received.filtered)
+                    failure = str(exc) if isinstance(exc, RetrievalError) else type(exc).__name__
+                    logger.warning('Series %s attempt %d failed: %s (stored=%d filtered=%d)',
+                                   series.get('SeriesNumber'), attempt + 1, failure,
+                                   len(received.stored), len(received.filtered))
+                    if receiver.disk_full:
+                        raise OSError(28, 'Disk full') from exc
+                    if not attempt:
+                        continue
+                    # A warning, failure or missing final cannot certify *any* SOP.
+                    # Re-request each item independently, only for bounded small series.
+                    if (not isinstance(exc, RepairableMoveError) or received.errors
+                            or not 0 < count <= min(MAX_REPAIR_PER_SERIES, repair_budget)):
+                        raise RetrievalError(failure) from exc
+                    run_cpu_bound(shutil.rmtree, stage)
+                    stage = None
+                    stage = tempfile.mkdtemp(prefix='.receiving-', dir=output_path)
+                    received = Received(stage)
+                    try:
+                        dual = bool(empty_cc00 and patient_key(series))
+                        assoc = association(fresh=True, repair=dual)
+                        if dual:
+                            repair_index, excluded, patient_id = repair_plan(assoc, series, count, receiver)
+                        else:
+                            repair_index, excluded, patient_id = instance_index(assoc, series), set(), None
+                        if index is not None and repair_index != index:
+                            raise RetrievalError('C-FIND IMAGE index changed')
+                        received.index_excluded.update(excluded)
+                        required = repair_index - excluded
+                        # Reserve every required SOP before trying an alternate model.
+                        # An all-excluded plan still consumes one repair slot.
+                        self._repair_requests += max(1, len(required))
+                        extra = min(MAX_REPAIR_PER_SERIES, repair_budget) - len(required)
+                        for sop in sorted(required):
+                            try:
+                                move(move_identifier(series, sop))
+                            except EmptyCC00:
+                                if (not patient_id or extra <= 0 or received.errors
+                                        or sop in received.stored or sop in received.filtered
+                                        or not assoc.is_established):
+                                    raise
+                                extra -= 1
+                                self._repair_requests += 1
+                                move(move_identifier(series, sop, patient_id), PatientMove)
+                                received.patient_root_instances += 1
+                        received.verify(count, repair_index)
+                    except InterruptedError:
+                        raise
+                    except Exception as repair_error:
+                        if receiver.disk_full:
+                            raise OSError(28, 'Disk full') from repair_error
+                        detail = (str(repair_error) if isinstance(repair_error, RetrievalError)
+                                  else type(repair_error).__name__)
+                        raise RetrievalError(f'{failure}. IMAGE repair failed ({detail})') from repair_error
+                    if received.stored or received.filtered:
+                        self.download_stats.repaired_series += 1
+                    logger.info('IMAGE plan verified: received=%d indexed exclusions=%d PatientRoot=%d',
+                                len(received.stored) + len(received.filtered), len(excluded),
+                                received.patient_root_instances)
+
+                if receiver.research and received.stored:
+                    # Validate transport first. A missing instance must fail retrieval,
+                    # never be explained away as an excluded, heterogeneous series.
+                    received.exclusion = run_cpu_bound(received.evidence.exclusion)
+                    if received.exclusion:
+                        received.filtered.update(received.stored)
+                        received.stored.clear()
+                        received.size = 0
+                if received.stored:
+                    run_cpu_bound(os.rename, stage, folder)
+                    stage = None
+                    received.folder = folder
+                return received
+            finally:
+                if stage is not None:
+                    run_cpu_bound(shutil.rmtree, stage)
+
     def download_study(self, accession_number, output_dir=".", custom_folder_name=None,
                        on_series_downloaded=None, modality_filter=None, min_series_files=None,
-                       exclude_derived=True, derived_keywords=None):
-        """Download Study data (directly from PACS, no ZIP generation)
-
-        Args:
-            accession_number: 检查号
-            output_dir: 输出目录
-            custom_folder_name: 自定义文件夹名
-            on_series_downloaded: 下载完成回调
-            modality_filter: 可选，模态过滤（如 'MR', 'CT'，支持逗号分隔多个）
-            min_series_files: 可选，最小序列文件数
-            exclude_derived: 是否排除衍生序列，默认True
-            derived_keywords: 可选，本次任务生效的衍生序列关键词列表（覆盖全局配置）
-        """
-        logger.info(f"🔍 Downloading AccessionNumber: {accession_number}")
-
-        # 查询Series信息（应用过滤条件）
-        series_metadata = self._query_series_metadata(
-            accession_number,
-            modality_filter=modality_filter,
-            min_series_files=min_series_files,
-            exclude_derived=exclude_derived,
-            derived_keywords=derived_keywords
-        )
+                       exclude_derived=True, derived_keywords=None, series_metadata=None):
+        """Return a directory only after every planned series has been reconciled."""
+        self.download_stats = stats = DownloadStats()
+        self._retrieval_error = None
+        self._retrieved_folders = {}
+        self._repair_requests = 0
+        self._checksum_cache.clear()
+        try:
+            if series_metadata is None:
+                series_metadata = self._query_series_metadata(
+                    accession_number, modality_filter=modality_filter, min_series_files=min_series_files,
+                    exclude_derived=exclude_derived, derived_keywords=derived_keywords)
+        except RetrievalError as exc:
+            self._retrieval_error = str(exc)
+            logger.error('PACS query incomplete: %s', exc)
+            return None
         if not series_metadata:
-            logger.error(f"❌ No data found for: {accession_number}")
+            self._retrieval_error = 'No series found in PACS'
             return None
 
-        # 重置下载统计
-        self.download_stats = DownloadStats(total_series=len(series_metadata))
-        self.failed_series_tracker = FailedSeriesTracker()
-
-        # 创建输出目录
-        timestamp = time.strftime('%Y%m%d_%H%M%S')
-        if custom_folder_name:
-            output_path = os.path.join(output_dir, custom_folder_name)
-        else:
-            output_path = os.path.join(output_dir, f"{accession_number}_{timestamp}")
-
+        stats.total_series = len(series_metadata)
+        stats.failed_series = stats.unattempted_series = stats.total_series
+        name = custom_folder_name or f"{accession_number}_{time.strftime('%Y%m%d_%H%M%S')}"
+        output_path = os.path.join(output_dir, name)
         os.makedirs(output_path, exist_ok=True)
+        if os.listdir(output_path):
+            self._retrieval_error = 'Retrieval output directory is not empty'
+            return None
 
-        # P3: 存储状态，包括校验和信息
-        storage_state = {
-            'current_path': '',
-            'current_series_uid': '',  # 当前处理的SeriesInstanceUID
-            'files_received': 0,
-            'current_series_files': set(),  # 当前序列接收的文件
-            'failed_files': [],  # 失败的文件记录
-            'series_uid_to_dir': {},  # SeriesInstanceUID到目录的映射，避免竞态条件
-            'unmapped_uids': set(),  # 已告警过的未注册SeriesInstanceUID，避免刷屏
-            'disk_full': False,  # 磁盘剩余空间不足标志，触发后快速失败
-            'recv_filter_decisions': {},  # SeriesInstanceUID -> bool，接收端衍生判定缓存
-            'recv_rejected_series': set(),  # 接收端判定为衍生、直接丢弃不落盘的序列
-            'recv_dropped_files': 0,  # 接收端丢弃的文件数
-            'used_series_dirs': {}  # 序列目录名 -> SeriesInstanceUID，检测目录名冲突
-        }
-
-        def _resolve_series_dir(series_num, series_desc, series_uid):
-            """计算序列目录，消解不同 UID 映射到同一目录名的情况。
-
-            同一 accession 下多个 study 可能复用相同的 SeriesNumber+SeriesDescription
-            （2026-10-09 M26052802565：两个 study 各有 Series 401/402），若不加区分，
-            两个序列的文件会混入同一目录，转换出混合体积。冲突时追加 UID 后缀。
-            同一 UID 重复解析（主流程/重试）必须返回同一目录。
-            """
-            base_name = f"{series_num:0>3}_{self._sanitize_folder_name(series_desc)}"
-            uid_key = str(series_uid).strip() if series_uid else ''
-            existing_uid = storage_state['used_series_dirs'].get(base_name)
-            if existing_uid is None or existing_uid == uid_key:
-                storage_state['used_series_dirs'][base_name] = uid_key
-                return os.path.join(output_path, base_name)
-            suffix = uid_key[-8:] if uid_key else 'nouid'
-            new_name = f"{base_name}_{suffix}"
-            logger.warning(
-                f"⚠️  Series folder name collision: '{base_name}' already used by UID "
-                f"...{existing_uid[-16:] if existing_uid else '?'}; "
-                f"using '{new_name}' for UID ...{uid_key[-16:] if uid_key else '?'}"
-            )
-            storage_state['used_series_dirs'][new_name] = uid_key
-            return os.path.join(output_path, new_name)
-
-        def handle_store(event):
-            """P3: 处理C-STORE请求，包含数据完整性校验"""
-            try:
-                dataset = event.dataset
-                dataset.file_meta = event.file_meta
-
-                # 验证SOP Instance UID
-                sop_instance_uid = dataset.SOPInstanceUID
-                if not sop_instance_uid:
-                    logger.error("❌ Received dataset without SOPInstanceUID")
-                    return 0xA701
-
-                # P0: 使用 SeriesInstanceUID 查找对应的目录，避免竞态条件
-                # 不能使用 storage_state['current_path']，因为它可能被下一个Series的循环修改
-                series_instance_uid = None
-                try:
-                    raw_series_uid = dataset.SeriesInstanceUID
-                    # 归一化为纯字符串，避免 pydicom UID 类型/空白差异导致映射查找失败
-                    series_instance_uid = str(raw_series_uid).strip() if raw_series_uid else None
-                except AttributeError:
-                    # SeriesInstanceUID 属性不存在，尝试从文件元数据获取
-                    logger.warning(f"⚠️  Dataset has no SeriesInstanceUID attribute, SOPInstanceUID={sop_instance_uid[:20]}...")
-                    # 使用当前路径作为fallback
-                    series_dir = storage_state['current_path']
-                except Exception as e:
-                    logger.error(f"❌ Failed to get SeriesInstanceUID from dataset: {e}, SOPInstanceUID={sop_instance_uid[:20]}...")
-                    return 0xA701
-
-                if series_instance_uid:
-                    series_dir = storage_state['series_uid_to_dir'].get(series_instance_uid)
-                    if not series_dir:
-                        # PACS 推送了未在 C-FIND 序列列表中注册的 Series：
-                        # 单独存放到 unmapped_series_* 目录，避免混入其他序列造成数据污染。
-                        # 不再使用 current_path 作为 fallback（会把不同序列混在一起）
-                        series_dir = os.path.join(
-                            output_path, f"unmapped_series_{series_instance_uid[-24:]}"
-                        )
-                        if series_instance_uid not in storage_state['unmapped_uids']:
-                            storage_state['unmapped_uids'].add(series_instance_uid)
-                            available_uids = list(storage_state['series_uid_to_dir'].keys())
-                            logger.warning(
-                                f"⚠️  No directory mapping for Series UID {series_instance_uid}, "
-                                f"available mappings: {len(available_uids)} {available_uids}, "
-                                f"storing separately in: {series_dir}"
-                            )
-                else:
-                    # 没有 SeriesInstanceUID，使用当前路径
-                    series_dir = storage_state['current_path']
-
-                # 接收端早丢弃：C-FIND 可能返回不全（缺 ImageType/SeriesDescription），
-                # 漏网的序列用首文件头部（已在内存，零额外 I/O）再判一次；
-                # 判定拒绝的序列后续文件直接丢弃不落盘、不进转换队列。
-                # 注意 C-STORE 仍返回 0x0000 成功——返回失败码会导致部分 PACS 中止整个 C-MOVE。
-                # 两类拒绝：
-                # 1) 非图像对象（PR/KO/SR 等模态，或首文件无 PixelData）——无条件，
-                #    与 exclude_derived 无关：它们无法转换，落盘只是几 KB 垃圾 dcm；
-                # 2) 衍生序列——仅当 exclude_derived 开启时判定。
-                if series_instance_uid:
-                    if series_instance_uid in storage_state['recv_rejected_series']:
-                        storage_state['recv_dropped_files'] += 1
-                        return 0x0000
-                    if series_instance_uid not in storage_state['recv_filter_decisions']:
-                        recv_reject = False
-                        recv_reason = ''
-                        recv_modality = getattr(dataset, 'Modality', None)
-                        if is_non_image_modality(recv_modality):
-                            recv_reject = True
-                            recv_reason = f"non-image modality={recv_modality}"
-                        elif 'PixelData' not in dataset:
-                            recv_reject = True
-                            recv_reason = f"no PixelData (modality={recv_modality})"
-                        elif exclude_derived:
-                            recv_reject, recv_reason = is_derived_series(
-                                getattr(dataset, 'SeriesDescription', None),
-                                getattr(dataset, 'ImageType', None),
-                                keywords=derived_keywords,
-                                modality=recv_modality
-                            )
-                        storage_state['recv_filter_decisions'][series_instance_uid] = recv_reject
-                        if recv_reject:
-                            storage_state['recv_rejected_series'].add(series_instance_uid)
-                            logger.warning(
-                                f"🚫 Rejecting series at receive time ({recv_reason}): "
-                                f"'{getattr(dataset, 'SeriesDescription', '')}' "
-                                f"(SeriesUID ...{series_instance_uid[-24:]}), files will be dropped"
-                            )
-                            storage_state['recv_dropped_files'] += 1
-                            return 0x0000
-
-                filename = f"{sop_instance_uid}.dcm"
-                filepath = os.path.join(series_dir, filename)
-
-                # 确保目录存在
-                os.makedirs(series_dir, exist_ok=True)
-
-                # 磁盘剩余空间检查：低于硬下限时拒收，避免写满磁盘产生大量 ENOSPC 错误
-                if storage_state['files_received'] % 10 == 0 or storage_state['disk_full']:
-                    try:
-                        free_gb = shutil.disk_usage(series_dir).free / (1024 ** 3)
-                        if free_gb < self._download_critical_free_gb:
-                            storage_state['disk_full'] = True
-                            logger.error(
-                                f"❌ Disk nearly full (free {free_gb:.2f}GB < "
-                                f"{self._download_critical_free_gb}GB), refusing to store {filename}"
-                            )
-                            return 0xA702
-                    except Exception:
-                        pass
-                if storage_state['disk_full']:
-                    return 0xA702
-
-                # 保存文件
-                # 不做全量重编码（pydicom 3.x 默认 enforce_file_format=False，
-                # 2.x 默认 write_like_original=True），原样序列化 CPU 开销低一个量级；
-                # 同时卸载到真实线程，避免 eventlet 事件循环被写盘 CPU 饿死。
-                # 注意必须补 128 字节 preamble：网络接收的 dataset 没有文件 preamble，
-                # write_like_original 模式原样保存导致文件缺 DICM 魔数——显式 VR 文件
-                # dcm2niix 还能靠启发式嗅探识别，隐式 VR（老 Philips 等）直接被拒收
-                # （"Unable to find any DICOM images"），整个序列回退到慢速 python-libs 转换。
-                # pynetdicom 解码的 Dataset 可能根本没有 preamble 属性（AttributeError），
-                # 必须用 getattr 且放在 try 内，避免异常逃出 C-STORE 回调。
-                try:
-                    if getattr(dataset, 'preamble', None) is None:
-                        dataset.preamble = b"\x00" * 128
-                    run_cpu_bound(dataset.save_as, filepath)
-                except Exception as e:
-                    logger.error(f"❌ Failed to save dataset to {filepath}: {e}")
-                    return 0xA700
-
-                # P3: 验证文件完整性（文件可读且大小合理）
-                if os.path.exists(filepath):
-                    file_size = os.path.getsize(filepath)
-                    if file_size < 128:  # DICOM文件最小头大小
-                        logger.warning(f"⚠️  File {filename} is too small ({file_size} bytes), may be corrupted")
-                        storage_state['failed_files'].append({'uid': sop_instance_uid, 'reason': 'too_small'})
-                        return 0xA702
-
-                    # P3: 计算并缓存校验和（可选，仅对关键文件）
-                    # 通过环境变量 ENABLE_CHECKSUM=1 启用，默认关闭以减少 I/O 开销。
-                    if os.environ.get('ENABLE_CHECKSUM', '0') == '1' and len(storage_state['current_series_files']) < 100:
-                        checksum = compute_file_checksum(filepath)
-                        if checksum:
-                            with self._checksum_lock:
-                                self._checksum_cache[filepath] = checksum
-
-                    storage_state['current_series_files'].add(filepath)
-                    storage_state['files_received'] += 1
-                    self.download_stats.total_bytes += file_size
-
-                    # 记录前5个文件和每10个文件
-                    if storage_state['files_received'] <= 5 or storage_state['files_received'] % 10 == 0:
-                        logger.info(f"   Received {storage_state['files_received']} files... (last: {filename[:40]}... in {os.path.basename(series_dir)})")
-                else:
-                    logger.error(f"❌ File {filepath} not found after save")
-                    return 0xA700
-
-                return 0x0000
-            except Exception as e:
-                logger.error(f"❌ Failed saving DICOM file: {e}", exc_info=True)
-                return 0xA700
-
-        # P0: 使用类级别的锁确保C-MOVE操作串行化
-        # C-MOVE协议需要启动C-STORE SCP服务器接收图像，固定端口无法支持并发
-        # 如果两个任务同时使用同一端口，会导致图像混杂到错误的目录
-        # P2: 增加排队追踪，让日志更透明
-        wait_start = time.time()
+        receiver = StoreReceiver(self._download_critical_free_gb, exclude_derived, derived_keywords,
+                                 research=getattr(self, 'research_volumes', False))
+        cancel = self.memory_cancel_check
+        wait_start = time.monotonic()
         with DICOMDownloadClient._cmove_waiter_lock:
             DICOMDownloadClient._cmove_waiter_count += 1
-            waiters_ahead = DICOMDownloadClient._cmove_waiter_count - 1
-        if waiters_ahead > 0:
-            logger.info(f"⏳ {accession_number} waiting for C-MOVE lock ({waiters_ahead} task(s) ahead)...")
-        else:
-            logger.info(f"🔒 Acquiring C-MOVE lock for {accession_number}...")
-
-        cancel = getattr(self, 'memory_cancel_check', None)
-        while not DICOMDownloadClient._cmove_lock.acquire(timeout=1):
-            if cancel and cancel():
-                with DICOMDownloadClient._cmove_waiter_lock:
-                    DICOMDownloadClient._cmove_waiter_count -= 1
-                return None
-        wait_sec = time.time() - wait_start
-        with DICOMDownloadClient._cmove_waiter_lock:
-            DICOMDownloadClient._cmove_waiter_count -= 1
-
-        if wait_sec > 3:
-            logger.info(f"🔓 C-MOVE lock acquired for {accession_number} after waiting {wait_sec:.1f}s, starting download...")
-        else:
-            logger.info(f"🔓 C-MOVE lock acquired for {accession_number}, starting download...")
-
-        # P0: 跟踪失败的序列以便重试
-        failed_series = []
-
-        # SCP 启动必须纳入 try：若 start_server 抛异常（典型：CALLING_PORT 被
-        # 前一次崩溃残留的僵尸进程占用），异常会绕过 finally 导致 _cmove_lock
-        # 永不释放，后续所有任务永久阻塞在 acquire（2026-09-13 136 事故）。
-        server = None
         try:
-            # 启动C-STORE SCP
+            while not DICOMDownloadClient._cmove_lock.acquire(timeout=1):
+                if cancel and cancel():
+                    self._retrieval_error = 'Retrieval cancelled'
+                    return None
+        finally:
+            with DICOMDownloadClient._cmove_waiter_lock:
+                DICOMDownloadClient._cmove_waiter_count -= 1
+
+        server = None
+        attempted = 0
+        used_folders = set()
+        try:
+            logger.info('C-MOVE lock acquired for %s after waiting %.1fs, starting download...',
+                        accession_number, time.monotonic() - wait_start)
             ae_scp = AE(ae_title=self.pacs_config['CALLING_AET'])
             ae_scp.supported_contexts = AllStoragePresentationContexts
-            ae_scp.add_requested_context(StudyRootQueryRetrieveInformationModelMove)
-
-            server = ae_scp.start_server(
-                ('', self.pacs_config['CALLING_PORT']),
-                block=False,
-                evt_handlers=[(evt.EVT_C_STORE, handle_store)]
-            )
-            # P1: 使用上下文管理器管理关联
-            with AssociationManager(self.ae, self.pacs_config) as assoc:
-                # 下载每个Series（P0: 失败隔离）
-                for i, series in enumerate(series_metadata):
+            server = ae_scp.start_server(('', self.pacs_config['CALLING_PORT']), block=False,
+                                         evt_handlers=[(evt.EVT_C_STORE, receiver.handle_store),
+                                                       (evt.EVT_REQUESTED, receiver.requested),
+                                                       (evt.EVT_ACCEPTED, receiver.accepted)])
+            manager = AssociationManager(self.ae, self.pacs_config)
+            with manager:
+                for i, series in enumerate(series_metadata, 1):
                     if cancel and cancel():
-                        return None
-                    series_num = series.get('SeriesNumber', f'Series{i+1}')
-                    series_desc = series.get('SeriesDescription', 'Unknown')
-                    series_uid = series.get('SeriesInstanceUID')
-                    series_dir = _resolve_series_dir(series_num, series_desc, series_uid)
-
-                    # P0: 注册SeriesInstanceUID到目录的映射，用于C-STORE回调查找
-                    # 这避免了竞态条件：C-STORE可能在下一个Series的循环开始后才到达
-                    if series_uid:
-                        # 归一化为纯字符串，与 handle_store 中的查找保持一致
-                        series_uid = str(series_uid).strip()
-                        storage_state['series_uid_to_dir'][series_uid] = series_dir
-                        logger.debug(f"   Registered series_uid mapping: {series_uid[:20]}... -> {series_dir}")
-                    else:
-                        logger.warning(f"   Series {series_num} has no SeriesInstanceUID, cannot register mapping")
-                    storage_state['current_path'] = series_dir
-                    storage_state['current_series_uid'] = series_uid
-                    storage_state['current_series_files'] = set()  # 重置当前序列文件集合
-
+                        raise InterruptedError('Retrieval cancelled')
+                    self._wait_for_disk_low(output_path)
+                    number = self._sanitize_folder_name(series.get('SeriesNumber', str(i)))
+                    desc = series.get('SeriesDescription', 'Unknown')
+                    base = f'{number:0>3}_{self._sanitize_folder_name(desc)}'
+                    name = base
+                    suffix = 1
+                    while name.casefold() in used_folders:
+                        suffix += 1
+                        name = f'{base}_{suffix}'
+                    used_folders.add(name.casefold())
+                    folder = os.path.join(output_path, name)
+                    logger.info('Downloading series %d/%d: %s - %s', i, stats.total_series, number, desc)
+                    attempted += 1
                     try:
-                        logger.info(f"📥 Downloading series {i+1}/{len(series_metadata)}: {series_num} - {series_desc}")
-
-                        # 当磁盘剩余空间达到低水位时，暂停下载以等待转换/清理
-                        try:
-                            self._wait_for_disk_low(output_path)
-                        except Exception:
-                            pass
-
-                        # 磁盘已满（C-STORE 拒收过文件），中止后续序列下载
-                        if storage_state['disk_full']:
-                            logger.error(
-                                f"❌ Disk nearly full, aborting remaining "
-                                f"{len(series_metadata) - i} series download"
-                            )
-                            break
-
-                        # P2: 动态 C-MOVE 超时：根据 series 大小和类型调整
-                        cmove_timeout = self._get_series_cmove_timeout(series)
-                        # 同时调整网络层和应用层超时
-                        assoc.dimse_timeout = cmove_timeout
-                        assoc.network_timeout = min(cmove_timeout + 30, self._cmove_base_timeouts['maximum'])
-                        logger.info(f"   ⏱️  C-MOVE timeout set to {cmove_timeout}s for Series {series_num}")
-
-                        # P2: 关联健康检查，如果断开则直接失败，由外层重试阶段重建
-                        if not assoc.is_established:
-                            logger.warning(f"   ⚠️  Association lost before Series {series_num}, will retry with fresh connection")
-                            raise ConnectionError(f"Association lost for series {series_num}, will retry")
-
-                        # 发送C-MOVE请求
-                        move_ds = Dataset()
-                        move_ds.QueryRetrieveLevel = 'SERIES'
-                        move_ds.StudyInstanceUID = series['StudyInstanceUID']
-                        move_ds.SeriesInstanceUID = series_uid
-
-                        logger.info(f"   Sending C-MOVE request for Series {series_num}...")
-
-                        # 报告下载进度
-                        if callable(self.download_progress_callback):
-                            try:
-                                progress_pct = 40 + int((i / len(series_metadata)) * 40)
-                                self.download_progress_callback(i + 1, len(series_metadata), series_desc, progress_pct)
-                            except Exception as cb_e:
-                                logger.warning(f"   Progress callback error: {cb_e}")
-
-                        # P2: 记录该 series 下载前的文件计数，用于后续判断是否有实际进展
-                        files_before = storage_state['files_received']
-
-                        responses = assoc.send_c_move(
-                            move_ds,
-                            self.pacs_config['CALLING_AET'],
-                            query_model=StudyRootQueryRetrieveInformationModelMove
-                        )
-
-                        # 跟踪C-MOVE响应状态
-                        move_status = None
-                        error_messages = []
-                        for (status, identifier) in responses:
-                            if status:
-                                move_status = status.Status
-                                if status.Status == 0x0000:
-                                    logger.info(f"   Series {series_num} C-MOVE completed successfully")
-                                    self.download_stats.completed_series += 1
-                                elif status.Status != 0xFF00:  # 0xFF00 是Pending状态
-                                    error_msg = f"0x{status.Status:04X}"
-                                    error_messages.append(error_msg)
-                                    logger.warning(f"   Series {series_num} C-MOVE status: {error_msg}")
-
-                        if move_status is None:
-                            logger.warning(f"   ⚠️  Series {series_num}: No C-MOVE response received (timeout or network issue)")
-                            raise TimeoutError(f"No C-MOVE response for series {series_num}")
-
-                        # 检查是否有错误状态
-                        if error_messages and move_status != 0x0000:
-                            raise RuntimeError(f"C-MOVE failed with status: {error_messages[-1]}")
-
-                        # P2: 检查是否有实际文件接收（防止 PACS 返回 0x0000 但无文件）
-                        files_after = storage_state['files_received']
-                        if files_after == files_before:
-                            logger.warning(f"   ⚠️  Series {series_num}: C-MOVE completed but 0 files received")
-                            # 不立即报错，某些 PACS 可能返回空序列，让后续流程处理
-
-                        time.sleep(0.1)  # 短暂延迟，让文件写入完成（C-STORE 回调已同步写入）
-
-                        # 通知外部：该Series下载完成
-                        if callable(on_series_downloaded):
-                            try:
-                                on_series_downloaded(series_dir, series)
-                            except InterruptedError:
-                                return None
-                            except Exception as e:
-                                logger.warning(f"⚠️  Series callback failed: {e}")
-
-                    except Exception as e:
-                        # P0: 失败隔离 - 记录错误但继续处理下一个序列
-                        logger.error(f"❌ Series {series_num} download failed: {e}")
-                        self.failed_series_tracker.add(series_uid, series, e)
-                        failed_series.append(series)
-                        self.download_stats.failed_series += 1
-                        self.download_stats.errors.append({
-                            'series': series_num,
-                            'error': str(e),
-                            'timestamp': time.time()
-                        })
-                        # P2: 如果是连接错误，后续 series 也无法下载，跳出循环等待重试阶段统一处理
-                        if isinstance(e, (ConnectionError, OSError)):
-                            logger.warning(f"   ⚠️  Connection lost during Series {series_num}, breaking loop to retry with fresh association")
-                            break
-                        # 继续处理下一个序列，不中断整个下载流程
+                        received = self._retrieve_series(
+                            manager, receiver, series, output_path, folder,
+                            MAX_REPAIR_PER_DOWNLOAD - self._repair_requests)
+                    except RetrievalError as exc:
+                        stats.errors.append({'position': i, 'error': str(exc)})
+                        logger.error('PACS series %d/%d unresolved: %s', i, stats.total_series, exc)
                         continue
 
-            # P0: 尝试重试失败的序列
-            # P2: 增强重试——重试前清理旧文件，并使用新关联
-            retryable = self.failed_series_tracker.get_retryable_series()
-            if retryable and storage_state['disk_full']:
-                logger.error("⛔ Skipping retry phase: disk nearly full")
-                retryable = []
-            if retryable:
-                logger.info(f"🔄 Attempting to retry {len(retryable)} failed series...")
-                # 为重试创建新的关联（避免使用可能已断开的旧关联）
-                retry_assoc_mgr = AssociationManager(self.ae, self.pacs_config)
-                if retry_assoc_mgr.connect(max_retries=2, base_delay=2.0):
-                    retry_assoc = retry_assoc_mgr.assoc
-                    try:
-                        for series_uid, series_info in retryable:
-                            if cancel and cancel():
-                                return None
-                            try:
-                                series_num = series_info.get('SeriesNumber', 'Unknown')
-                                series_desc = series_info.get('SeriesDescription', 'Unknown')
-                                # 与主流程共用同一解析逻辑，确保同一 UID 解析到同一目录
-                                series_dir = _resolve_series_dir(series_num, series_desc, series_uid)
+                    if received.exclusion:
+                        reason = received.exclusion
+                        stats.volume_exclusions[reason] = stats.volume_exclusions.get(reason, 0) + 1
+                        logger.info('Research volume excluded at series %d (%s)', i, reason)
+                    files = len(received.stored)
+                    stats.index_excluded_instances += len(received.index_excluded)
+                    if received.index_excluded and not received.stored and not received.filtered:
+                        stats.index_excluded_series += 1
+                    stats.patient_root_instances += received.patient_root_instances
+                    stats.filtered_instances += len(received.filtered)
+                    stats.stored_instances += files
+                    stats.total_bytes += received.size
+                    logger.info('Series %s verified: stored=%d filtered=%d duplicates=%d',
+                                number, files, len(received.filtered), received.duplicates)
+                    if (files and not received.packed_volume and min_series_files and files < min_series_files
+                            and series.get('Modality', '').upper() in {'CT', 'MR', 'MRI', 'PT', 'NM', 'US'}):
+                        logger.info('Series %s below minimum eligible files (%d)', number, files)
+                        run_cpu_bound(shutil.rmtree, folder)
+                        files = 0
+                    if files:
+                        self._retrieved_folders[folder] = files
+                        if os.environ.get('ENABLE_CHECKSUM') == '1':
+                            for sop in sorted(received.stored)[:100]:
+                                path = os.path.join(folder, sop + '.dcm')
+                                checksum = run_cpu_bound(compute_file_checksum, path)
+                                if checksum:
+                                    self._checksum_cache[path] = checksum
+                        if callable(on_series_downloaded):
+                            # Never retry a callback that might have enqueued the folder.
+                            on_series_downloaded(folder, series)
+                    else:
+                        stats.filtered_series += 1
 
-                                # P2: 重试前清理旧文件
-                                removed = self._cleanup_series_dir(series_dir)
-                                if removed > 0:
-                                    logger.info(f"   🧹 Cleaned {removed} old file(s) before retrying Series {series_num}")
-
-                                # P0: 注册SeriesInstanceUID到目录的映射，用于C-STORE回调查找
-                                series_uid = str(series_uid).strip()
-                                storage_state['series_uid_to_dir'][series_uid] = series_dir
-                                storage_state['current_path'] = series_dir
-                                storage_state['current_series_uid'] = series_uid
-                                storage_state['current_series_files'] = set()
-
-                                logger.info(f"🔄 Retrying Series {series_num}...")
-
-                                # P2: 动态超时
-                                cmove_timeout = self._get_series_cmove_timeout(series_info)
-                                retry_assoc.dimse_timeout = cmove_timeout
-                                retry_assoc.network_timeout = min(cmove_timeout + 30, self._cmove_base_timeouts['maximum'])
-
-                                # P2: 重试前检查关联健康
-                                if not retry_assoc.is_established:
-                                    logger.warning(f"   ⚠️  Retry association lost, attempting reconnect...")
-                                    if not retry_assoc_mgr.reconnect(max_retries=2, base_delay=2.0):
-                                        logger.error(f"❌ Failed to reconnect for retry of Series {series_num}")
-                                        continue
-                                    retry_assoc = retry_assoc_mgr.assoc
-
-                                move_ds = Dataset()
-                                move_ds.QueryRetrieveLevel = 'SERIES'
-                                move_ds.StudyInstanceUID = series_info['StudyInstanceUID']
-                                move_ds.SeriesInstanceUID = series_uid
-
-                                responses = retry_assoc.send_c_move(
-                                    move_ds,
-                                    self.pacs_config['CALLING_AET'],
-                                    query_model=StudyRootQueryRetrieveInformationModelMove
-                                )
-
-                                move_status = None
-                                for (status, identifier) in responses:
-                                    if status:
-                                        move_status = status.Status
-                                        if status.Status == 0x0000:
-                                            logger.info(f"   Series {series_num} retry successful")
-                                            self.download_stats.completed_series += 1
-                                            self.download_stats.failed_series -= 1
-                                            if callable(on_series_downloaded):
-                                                on_series_downloaded(series_dir, series_info)
-                                            break
-                                        elif status.Status != 0xFF00:
-                                            logger.warning(f"   Series {series_num} retry status: 0x{status.Status:04X}")
-
-                                if move_status is None:
-                                    logger.warning(f"   Series {series_num} retry: No C-MOVE response")
-                                elif move_status != 0x0000:
-                                    logger.warning(f"   Series {series_num} retry failed with status 0x{move_status:04X}")
-
-                                time.sleep(0.5)
-
-                            except InterruptedError:
-                                return None
-                            except Exception as e:
-                                logger.error(f"❌ Series {series_info.get('SeriesNumber')} retry failed: {e}")
-                    finally:
-                        if retry_assoc and retry_assoc.is_established:
-                            try:
-                                retry_assoc.release()
-                            except Exception as e:
-                                logger.warning(f"Error releasing retry association: {e}")
-                else:
-                    logger.error("❌ Failed to establish PACS connection for retry phase")
-
-        except ConnectionError as e:
-            logger.error(f"❌ Failed to establish PACS connection: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"❌ Download error: {e}", exc_info=True)
-            return None
+                    stats.completed_series += 1
+                    if callable(self.download_progress_callback):
+                        try:
+                            done = stats.completed_series
+                            self.download_progress_callback(done, stats.total_series, desc,
+                                                            40 + int(done * 40 / stats.total_series))
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            logger.warning('Progress callback failed: %s', type(exc).__name__)
+        except Exception as exc:
+            reason = 'Disk full' if receiver.disk_full else type(exc).__name__
+            self._retrieval_error = f'PACS retrieval stopped ({reason})'
+            logger.error('%s at series %d', self._retrieval_error, attempted, exc_info=True)
         finally:
-            if server is not None:
-                try:
+            try:
+                if server is not None:
                     server.shutdown()
-                except Exception as e:
-                    logger.warning(f"Error shutting down C-STORE SCP: {e}")
-            # P2: 确保锁被释放（防御性编程，防止异常导致死锁）
-            if DICOMDownloadClient._cmove_lock.locked():
-                try:
-                    DICOMDownloadClient._cmove_lock.release()
-                    logger.debug(f"🔓 C-MOVE lock released for {accession_number}")
-                except RuntimeError:
-                    pass  # 锁已被释放
+            except Exception:
+                self._retrieval_error = 'Storage SCP shutdown failed'
+                logger.exception(self._retrieval_error)
+            finally:
+                DICOMDownloadClient._cmove_lock.release()
 
-        # 磁盘满导致下载中止：返回 None 终止整个工作流
-        if storage_state['disk_full']:
-            logger.error(
-                f"❌ Download aborted: disk nearly full "
-                f"(free < {self._download_critical_free_gb}GB)"
-            )
+        stats.unattempted_series = stats.total_series - attempted
+        stats.failed_series = stats.total_series - stats.completed_series
+        if stats.failed_series or self._retrieval_error:
+            detail = self._retrieval_error or stats.errors[0]['error']
+            self._retrieval_error = (f'PACS retrieval incomplete ({stats.completed_series}/{stats.total_series} '
+                                     f'verified, {stats.unattempted_series} unattempted): {detail}')
+            logger.error('%s. Stats: %s', self._retrieval_error, stats.get_summary())
+            with open(os.path.join(output_path, '.failed_series.json'), 'w', encoding='utf-8') as handle:
+                json.dump(dict(stats.get_summary(), failures=stats.errors), handle, indent=2)
             return None
-
-        # 打印下载统计
-        stats_summary = self.download_stats.get_summary()
-        logger.info(f"✅ Download complete! Stats: {stats_summary}")
-        if storage_state['recv_dropped_files'] > 0:
-            logger.info(
-                f"🚫 Receive-time filter dropped {storage_state['recv_dropped_files']} file(s) "
-                f"from {len(storage_state['recv_rejected_series'])} derived/non-image series "
-                f"(not written to disk)"
-            )
-        logger.info(f"📁 Files saved to: {output_path}")
-
-        # 如果有永久失败的序列，记录到文件
-        failure_summary = self.failed_series_tracker.get_summary()
-        if failure_summary['permanent_failures']:
-            failure_file = os.path.join(output_path, '.failed_series.json')
-            try:
-                with open(failure_file, 'w', encoding='utf-8') as f:
-                    json.dump(failure_summary, f, indent=2)
-                logger.warning(f"⚠️  {len(failure_summary['permanent_failures'])} series permanently failed, see {failure_file}")
-            except Exception as e:
-                logger.error(f"Failed to write failure log: {e}")
-
-        # 保存校验和缓存供后续验证
+        logger.info('Download complete! Stats: %s', stats.get_summary())
+        logger.info('Files saved to: %s', output_path)
+        if not self._retrieved_folders:
+            self._retrieval_error = 'No eligible files after receive filters'
+            return None
         if self._checksum_cache:
-            checksum_file = os.path.join(output_path, '.checksums.json')
-            try:
-                with open(checksum_file, 'w', encoding='utf-8') as f:
-                    json.dump(self._checksum_cache, f, indent=2)
-            except Exception as e:
-                logger.error(f"Failed to write checksum cache: {e}")
+            with open(os.path.join(output_path, '.checksums.json'), 'w', encoding='utf-8') as handle:
+                json.dump(self._checksum_cache, handle, indent=2)
+        return output_path
 
-        return output_path if storage_state['files_received'] > 0 else None
-    
     def extract_zip(self, zip_filepath, extract_dir=None):
         """解压zip_filepath到指定目录。
 
@@ -1672,27 +1379,6 @@ class DICOMDownloadClient:
         # 标准序列
         return self._cmove_base_timeouts['standard']
 
-    @staticmethod
-    def _cleanup_series_dir(series_dir: str) -> int:
-        """清理 series 目录中的旧 DICOM 文件，返回删除文件数"""
-        if not os.path.isdir(series_dir):
-            return 0
-        removed = 0
-        try:
-            for fname in os.listdir(series_dir):
-                if fname.startswith('.'):
-                    continue
-                fpath = os.path.join(series_dir, fname)
-                if os.path.isfile(fpath):
-                    try:
-                        os.remove(fpath)
-                        removed += 1
-                    except Exception:
-                        pass
-        except Exception as e:
-            logger.warning(f"⚠️  Failed to cleanup series dir {series_dir}: {e}")
-        return removed
-    
     def organize_dicom_files(self, extract_dir, organized_dir=None, output_format='nifti', min_series_files=None):
         """按Series整理并转换；串行路径与并行worker共用全局重处理背压。"""
         with heavy_processing_slot(
@@ -2022,11 +1708,12 @@ class DICOMDownloadClient:
     def _get_converted_files(self, series_path):
         """获取转换后的NPZ/NIfTI文件列表，优先NPZ"""
         try:
-            npz_files = sorted([f for f in os.listdir(series_path) if f.endswith('.npz')])
+            files = [f for f in os.listdir(series_path) if not is_overlay_output(f)]
+            npz_files = sorted(f for f in files if f.endswith('.npz'))
             if npz_files:
                 return [os.path.join(series_path, f) for f in npz_files], 'npz'
 
-            nifti_files = sorted([f for f in os.listdir(series_path) if f.endswith(('.nii.gz', '.nii'))])
+            nifti_files = sorted(f for f in files if f.endswith(('.nii.gz', '.nii')))
             if nifti_files:
                 return [os.path.join(series_path, f) for f in nifti_files], 'nifti'
 
@@ -2056,6 +1743,7 @@ class DICOMDownloadClient:
                 get_converted_files=self._get_converted_files,
                 assess_converted_file_quality=self._assess_converted_file_quality,
                 assess_series_quality_converted=self._assess_series_quality_converted,
+                include_series=getattr(self, '_upload_metadata_series', None),
                 append_mr_cleaned_sheet=self._append_mr_cleaned_sheet
             )
 
@@ -2106,16 +1794,16 @@ class DICOMDownloadClient:
             dict: 旧名称到新名称的映射字典，失败时返回空 dict
         """
         import pandas as pd
-        import shutil
         from src.core.mr_clean import process_mri_dataframe, generate_standardized_name, build_v2_dataframe
 
+        applied = {}
         try:
             if not os.path.isfile(excel_path):
                 logger.warning("[MR_RENAME] Excel not found, skipping rename")
                 return {}
 
             # 读取 metadata
-            df = pd.read_excel(excel_path, sheet_name='DICOM_Metadata')
+            df = run_cpu_bound(pd.read_excel, excel_path, sheet_name='DICOM_Metadata')
             if df.empty or 'Modality' not in df.columns:
                 return {}
 
@@ -2137,12 +1825,13 @@ class DICOMDownloadClient:
 
             # 建立旧名称到新名称的映射
             rename_map = {}
+            reserved = {name.casefold() for name in os.listdir(organized_dir)}
             for _, row in cleaned_df.iterrows():
                 old_folder = str(row.get('SeriesFolder', '')).strip()
                 series_num = row.get('SeriesNumber', '')
                 std_name = str(row.get('standardizedName', 'UNKNOWN')).strip()
 
-                if not old_folder:
+                if not old_folder or old_folder in rename_map:
                     continue
 
                 # SeriesNumber 格式化
@@ -2152,22 +1841,22 @@ class DICOMDownloadClient:
                     num_str = str(series_num).zfill(3) if series_num else '000'
 
                 new_folder = f"{num_str}_{std_name}"
+                if new_folder == old_folder:
+                    continue
                 # 避免重复名称
                 base_new = new_folder
                 counter = 1
-                while new_folder in rename_map.values() or new_folder == old_folder:
+                while new_folder.casefold() in reserved:
                     new_folder = f"{base_new}_{counter}"
                     counter += 1
-
-                if old_folder != new_folder:
-                    rename_map[old_folder] = new_folder
+                reserved.add(new_folder.casefold())
+                rename_map[old_folder] = new_folder
 
             if not rename_map:
                 logger.info("[MR_RENAME] No folders need renaming")
                 return {}
 
             # 执行重命名
-            renamed_count = 0
             for old_name, new_name in rename_map.items():
                 old_path = os.path.join(organized_dir, old_name)
                 new_path = os.path.join(organized_dir, new_name)
@@ -2181,36 +1870,43 @@ class DICOMDownloadClient:
                     continue
 
                 try:
-                    shutil.move(old_path, new_path)
+                    os.rename(old_path, new_path)
+                    applied[old_name] = new_name
                     logger.info(f"[MR_RENAME] Renamed: {old_name} -> {new_name}")
-                    renamed_count += 1
                 except Exception as e:
                     logger.error(f"[MR_RENAME] Failed to rename {old_name}: {e}")
 
             # 原始表和两个清洗表都同步新目录，避免证据/索引指向旧路径。
-            if renamed_count > 0:
-                df['SeriesFolder'] = df['SeriesFolder'].astype(str).replace(rename_map)
-                cleaned_df['SeriesFolder'] = cleaned_df['SeriesFolder'].astype(str).replace(rename_map)
-                with pd.ExcelWriter(excel_path, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-                    df.to_excel(writer, sheet_name='DICOM_Metadata', index=False)
-                    cleaned_df.drop(columns=['mr_semantics_v2'], errors='ignore').to_excel(
-                        writer, sheet_name='MR_Cleaned', index=False)
-                    build_v2_dataframe(cleaned_df).to_excel(
-                        writer, sheet_name='MR_Cleaned_v2', index=False)
-                logger.info(f"[MR_RENAME] Updated Excel with {renamed_count} renamed folders")
+            if applied:
+                df['SeriesFolder'] = df['SeriesFolder'].astype(str).replace(applied)
+                cleaned_df['SeriesFolder'] = cleaned_df['SeriesFolder'].astype(str).replace(applied)
 
-            return rename_map
+                def write_index():
+                    with pd.ExcelWriter(excel_path, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
+                        df.to_excel(writer, sheet_name='DICOM_Metadata', index=False)
+                        cleaned_df.drop(columns=['mr_semantics_v2'], errors='ignore').to_excel(
+                            writer, sheet_name='MR_Cleaned', index=False)
+                        build_v2_dataframe(cleaned_df).to_excel(
+                            writer, sheet_name='MR_Cleaned_v2', index=False)
+
+                run_cpu_bound(write_index)
+                logger.info(f"[MR_RENAME] Updated Excel with {len(applied)} renamed folders")
         except Exception as e:
             logger.error(f"[MR_RENAME] MR series rename failed: {e}")
-            return {}
+        return applied
 
     def process_upload_workflow(self, zip_path, base_output_dir, options=None):
         """上传ZIP流程：extract -> organize -> convert -> metadata。"""
         options = options or {}
+        if options.get('research_volumes') is True and (not options.get('auto_organize', True)
+                or options.get('output_format', 'nifti') not in ('nifti', 'npz')):
+            return {'success': False, 'error': 'Research uploads require organized NIfTI or NPZ volumes'}
 
         os.makedirs(base_output_dir, exist_ok=True)
 
-        extract_dir = self.extract_zip(zip_path, os.path.join(base_output_dir, 'extracted'))
+        extract_target = os.path.join(base_output_dir, 'extracted')
+        fresh_upload = os.path.isfile(zip_path) and not os.path.lexists(extract_target)
+        extract_dir = self.extract_zip(zip_path, extract_target)
         if not extract_dir:
             return {
                 'success': False,
@@ -2222,11 +1918,24 @@ class DICOMDownloadClient:
         series_info = {}
         excel_file = None
 
+        self.research_volumes = options.get('research_volumes') is True
+        self.upload_exclude_derived = options.get('exclude_derived', True)
+        keywords = options.get('derived_keywords')
+        self.upload_derived_keywords = keywords if isinstance(keywords, list) and keywords else None
         if options.get('auto_organize', True):
             organized_dir, series_info = self.organize_dicom_files(
                 extract_dir,
                 output_format=options.get('output_format', 'nifti')
             )
+            if self.research_volumes and fresh_upload and extract_dir == extract_target:
+                # The uploaded ZIP has its own extraction directory. Excluded
+                # folders must not remain available to later metadata scans.
+                def purge_excluded():
+                    with os.scandir(extract_dir) as folders:
+                        for entry in folders:
+                            if entry.is_dir(follow_symlinks=False) and entry.name not in series_info:
+                                shutil.rmtree(entry.path)
+                run_cpu_bound(purge_excluded)
 
         results = {
             'success': False,
@@ -2241,9 +1950,12 @@ class DICOMDownloadClient:
 
         if options.get('auto_metadata', True):
             try:
+                self._upload_metadata_series = set(series_info) if options.get('auto_organize', True) else None
                 results['excel_file'] = self.extract_dicom_metadata(organized_dir)
             except Exception as exc:
                 logger.warning("Optional upload metadata extraction failed: %s", exc)
+            finally:
+                self._upload_metadata_series = None
             if not results['excel_file']:
                 results['metadata_warning'] = 'metadata extraction failed or timed out'
         results['success'] = True
@@ -2253,7 +1965,7 @@ class DICOMDownloadClient:
                                 auto_extract=True, auto_organize=True, auto_metadata=True,
                                 keep_zip=True, keep_extracted=False, output_format='nifti',
                                 parallel_pipeline=True, modality_filter=None, min_series_files=None,
-                                exclude_derived=True, derived_keywords=None):
+                                exclude_derived=True, derived_keywords=None, series_metadata=None):
         """完整的工作流程：下载 -> 整理 -> 转换 -> 提取元数据
 
         Args:
@@ -2270,18 +1982,7 @@ class DICOMDownloadClient:
             min_series_files: 可选，最小序列文件数，少于该值的序列将被跳过
             exclude_derived: 是否排除衍生序列，默认True
 
-        Args:
-            accession_number: 检查号
-            base_output_dir: 基础输出目录
-            auto_extract: 自动解压（兼容性参数）
-            auto_organize: 自动整理文件
-            auto_metadata: 自动提取元数据
-            keep_zip: 保留ZIP文件（兼容性参数）
-            keep_extracted: 保留解压后的原始文件
-            output_format: 输出格式（'nifti' 或 'npz'）
-            parallel_pipeline: 是否使用并行流水线
-            modality_filter: 可选，模态过滤（如 'MR', 'CT'，支持逗号分隔多个）
-            min_series_files: 可选，最小序列文件数，少于该值的序列将被跳过
+            series_metadata: Web 预查询已成功完成的本次取图清单
         """
         logger.info(f"\n{'='*80}")
         logger.info(f"🚀 Starting full DICOM processing workflow")
@@ -2316,6 +2017,19 @@ class DICOMDownloadClient:
         cancel = getattr(self, 'memory_cancel_check', None)
         pipeline_errors = []
 
+        def _failure(reason):
+            # Workers have joined. Purge only directories created by this retrieval.
+            folders = getattr(self, '_retrieved_folders', {})
+            for folder in folders:
+                if os.path.isdir(folder):
+                    run_cpu_bound(shutil.rmtree, folder)
+            failure = {'success': False, 'error': reason, 'accession_number': accession_number}
+            if hasattr(self, 'download_stats'):
+                failure['retrieval'] = self.download_stats.get_summary()
+                if self.download_stats.errors:
+                    failure['retrieval_errors'] = self.download_stats.errors
+            return failure
+
         def _stopping():
             return stopped.is_set() or bool(cancel and cancel())
 
@@ -2342,7 +2056,7 @@ class DICOMDownloadClient:
                     modality_filter=modality_filter,
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
-                    derived_keywords=derived_keywords
+                    derived_keywords=derived_keywords, series_metadata=series_metadata
                 )
                 download_dir_holder['path'] = download_path
             except Exception as e:
@@ -2384,7 +2098,7 @@ class DICOMDownloadClient:
                         series_dir, series_folder, fmt,
                         min_series_files=min_series_files
                     )
-                except (MemoryError, InterruptedError) as e:
+                except (IncompleteSeries, MemoryError, InterruptedError) as e:
                     pipeline_errors.append(str(e) or type(e).__name__)
                     stopped.set()
                     series_queue.task_done()
@@ -2433,16 +2147,13 @@ class DICOMDownloadClient:
                 if _stopping() or series_queue.unfinished_tasks:
                     reason = pipeline_errors[0] if pipeline_errors else 'Series pipeline cancelled or incomplete'
                     logger.error('Workflow stopped before delivery: %s', reason)
-                    return {'success': False, 'error': reason}
+                    return _failure(reason)
             finally:
                 # P2: 停止看门狗（确保异常时也能停止，避免线程泄漏）
                 self.memory_cancel_check = cancel
                 watchdog.stop()
 
             download_dir = download_dir_holder['path']
-            if not download_dir:
-                logger.error("❌ Download failed, workflow terminated")
-                return None
         else:
             download_dir = self.download_study(
                 accession_number,
@@ -2450,11 +2161,11 @@ class DICOMDownloadClient:
                 modality_filter=modality_filter,
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
-                derived_keywords=derived_keywords
+                derived_keywords=derived_keywords, series_metadata=series_metadata
             )
-            if not download_dir:
-                logger.error("❌ Download failed, workflow terminated")
-                return None
+
+        if not download_dir or _stopping():
+            return _failure(getattr(self, '_retrieval_error', None) or 'PACS retrieval incomplete')
 
         results = {
             'accession_number': accession_number,
@@ -2462,6 +2173,9 @@ class DICOMDownloadClient:
             'extract_dir': download_dir,  # 保持接口兼容性
             'success': False
         }
+
+        if hasattr(self, 'download_stats'):
+            results['retrieval'] = self.download_stats.get_summary()
 
         if auto_organize:
             # 步骤2: 整理DICOM文件
@@ -2478,10 +2192,22 @@ class DICOMDownloadClient:
                 time.sleep(0.5)
                 # 检查下载目录中的文件状态
                 self._wait_for_files_stable(download_dir)
-                _, series_info = self.organize_dicom_files(download_dir, output_format=output_format, min_series_files=min_series_files)
+                try:
+                    _, series_info = self.organize_dicom_files(
+                        download_dir, output_format=output_format, min_series_files=min_series_files)
+                except IncompleteSeries as exc:
+                    return _failure(str(exc))
                 results['organized_dir'] = organized_dir
                 results['series_info'] = series_info
 
+            # D24 allows named conversion errors. Missing callbacks, vanished
+            # directories or fewer inputs than verified are retrieval failures.
+            retrieved = getattr(self, '_retrieved_folders', {})
+            expected = {os.path.basename(folder): n for folder, n in retrieved.items()}
+            if expected and (set(series_info) != set(expected) or any(
+                    not series_info[key].get('conversion_error') and series_info[key].get('file_count') != n
+                    for key, n in expected.items())):
+                return _failure('PACS retrieval incomplete during organization')
             if not _accept_series_results(results, series_info):
                 return results
 
@@ -2533,10 +2259,18 @@ class DICOMDownloadClient:
                 if not excel_file:
                     results['metadata_warning'] = 'metadata extraction failed or timed out'
 
+        elif getattr(self, '_retrieved_folders', None):
+            # Explicit raw mode still needs an allowlist for Web packaging.
+            results['organized_dir'] = download_dir
+            results['series_info'] = {
+                os.path.basename(folder): {'path': folder, 'file_count': count}
+                for folder, count in self._retrieved_folders.items()
+            }
+
         # Reaching here means download and any requested conversion succeeded.
         # Optional metadata, or disabled organizing for raw-DICOM retrieval,
         # must not leave a fully downloaded study in the default failed state.
-        results['success']=True
+        results['success'] = True
 
         # 打印最终结果
         logger.info(f"\n{'='*80}")

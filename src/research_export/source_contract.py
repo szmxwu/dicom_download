@@ -216,8 +216,10 @@ class Authorization:
   final=dict(self.evidence,validation=manifest['authorization']['validation'],export_id=manifest['export_id'],completed_at=int(time.time()))
   if manifest.get('excluded_auxiliaries'):
    final['excluded_auxiliaries']=manifest['excluded_auxiliaries']
-  if self.format_recovery:
+  if 'excluded_files' in manifest:
    final['excluded_files']=manifest['excluded_files']
+  if manifest['authorization'].get('partial_publication'):
+   final['partial_publication']=manifest['authorization']['partial_publication']
   atomic(self.path/'source-contract-evidence.json',final)
 
 

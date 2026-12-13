@@ -32,6 +32,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 import pandas as pd
 import pydicom
 import re
+from src.core.constants import is_overlay_output
 from src.core.mr_index import representative_metadata, attach_mr_index
 from src.utils.offload import run_cpu_bound
 
@@ -243,6 +244,7 @@ def extract_dicom_metadata(
     assess_converted_file_quality: Callable[[str, Optional[str]], Union[ImageQualityResult, int]],
     assess_series_quality_converted: Callable[[List[str], Optional[str], Optional[str]], Dict],
     append_mr_cleaned_sheet: Callable[[pd.DataFrame, str], None],
+    *, include_series=None,
 ) -> Optional[str]:
     """
     从已整理的 DICOM 目录中提取元数据并生成 Excel 报告。
@@ -274,7 +276,8 @@ def extract_dicom_metadata(
 
     # List all series folders (skip 'organized' subdirectory if exists - legacy compatibility)
     series_folders = [f for f in os.listdir(organized_dir)
-                      if os.path.isdir(os.path.join(organized_dir, f)) and f != 'organized']
+                      if (include_series is None or f in include_series)
+                      and os.path.isdir(os.path.join(organized_dir, f)) and f != 'organized']
     logger.info(f"   Found {len(series_folders)} series folders: {series_folders}")
 
     for series_folder in series_folders:
@@ -285,6 +288,7 @@ def extract_dicom_metadata(
         logger.info(f"📂 Processing series: {series_folder}")
 
         converted_files, _ = get_converted_files(series_path)
+        converted_files = [f for f in converted_files if not is_overlay_output(f)]
 
         dicom_files: List[str] = []
         for file in os.listdir(series_path):
@@ -415,7 +419,7 @@ def extract_dicom_metadata(
             # Fallback: only if no cache or cache failed to load
             if not cache_loaded:
                 logger.warning(f"     ⚠️  No DICOM files found in {series_folder}, trying NIfTI fallback")
-                nifti_files = [f for f in os.listdir(series_path) if f.endswith(('.nii.gz', '.nii'))]
+                nifti_files = [f for f in os.listdir(series_path) if f.endswith(('.nii.gz', '.nii')) and not is_overlay_output(f)]
                 if nifti_files:
                     metadata = {
                         'SeriesFolder': series_folder,

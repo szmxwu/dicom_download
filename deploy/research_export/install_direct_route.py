@@ -11,6 +11,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
+from src.research_export.cohort_fetch import COHORT_LIMIT
 from src.research_export.cohorts import FP, atomic, canonical, identifier, read_json
 from src.research_export.direct_site import cohort_endpoint
 
@@ -19,6 +20,19 @@ CONFIG = Path('/etc/research-fetch/config.json')
 RECEIVER = Path('/etc/research-approval-receiver/config.json')
 STATE = Path('/var/lib/pi-approval-rpc217')
 FIELDS = {'cohort_id','project_id','source_id','transport','cases','spec_sha256','expires_at'}
+
+
+def _add_route(cohorts, cid, scope):
+    if type(cohorts) is not dict or len(cohorts) > COHORT_LIMIT:
+        raise ValueError('COHORT_REGISTRY_LIMIT')
+    if cid in cohorts:
+        if cohorts[cid] != scope:
+            raise ValueError('EXISTING_ROUTE_IMMUTABLE')
+        return False
+    if len(cohorts) >= COHORT_LIMIT:
+        raise ValueError('COHORT_REGISTRY_LIMIT')
+    cohorts[cid] = scope
+    return True
 
 
 def install(config_path, envelope, issuer, now=None, *, state=STATE):
@@ -53,13 +67,7 @@ def install(config_path, envelope, issuer, now=None, *, state=STATE):
         scope={k:route[k] for k in ('project_id','source_id','transport','spec_sha256')}
         endpoint=cohort_endpoint(cfg,scope)
         cohorts=cfg.setdefault('cohorts',{})
-        if cid in cohorts:
-            if cohorts[cid]!=scope:
-                raise ValueError('EXISTING_ROUTE_IMMUTABLE')
-        else:
-            if len(cohorts)>=128:
-                raise ValueError('COHORT_REGISTRY_LIMIT')
-            cohorts[cid]=scope
+        if _add_route(cohorts, cid, scope):
             original=config_path.stat()
             atomic(config_path,cfg,original.st_mode & 0o777,original.st_gid)
     return {'cohort_id':cid,'state':'REGISTERED_NOT_STARTED','endpoint':endpoint}

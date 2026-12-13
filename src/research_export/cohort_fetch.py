@@ -1,5 +1,6 @@
 """Certificate-owning cohort follower. Only registered opaque IDs and approved child grants."""
 import json,os,re,pwd,stat,secrets,threading,time,urllib.request,urllib.error
+from functools import lru_cache
 from pathlib import Path
 from .cohorts import atomic,read_json,identifier,CohortDenied,SOURCES
 from .fetch import NoRedirect,error_code,failure_diagnostic
@@ -11,7 +12,9 @@ from .direct_site import cohort_endpoint,tls_context
 FOLLOW_STATE_LIMIT=128*1024**2
 GRANT_STATE_LIMIT=32*1024**2
 ACTIVE_FOLLOW_LIMIT=8
-COHORT_LIMIT=128
+# H217 retained registrations only. Keep in step with admission and the
+# issuer's reservation ledger. This does not grant a live transfer slot.
+COHORT_LIMIT=256
 WAITING_FOR_SLOT='WAITING_FOR_SLOT'
 ORDINARY_CASE_STATES=('PENDING','SUBMITTING','ACQUIRING','VERIFYING','PUBLISHING')
 TRANSIENT_ERRORS={'SERVICE_UNAVAILABLE','UPSTREAM_UNAVAILABLE','RETRY_LATER','REQUEST_FAILED','COHORT_METADATA_NOT_READY'}
@@ -45,6 +48,19 @@ def delivery_pending(row):
  if 'cache' in status:expected.update(child['grant_id'] for child in status.get('published',[]))
  return any(gid not in confirmed or receipts.get(gid,{}).get('state')!='CONFIRMED' for gid in expected)
 
+def retrying_source_read(status):
+ # An all-HOLD projection can be a short inter-attempt backoff. Only the
+ # worker can confirm absence of a payload and submit the next read. Keep
+ # polling and renewing its lease here, never create a second request.
+ incidents=status.get('incidents')
+ if not isinstance(incidents,list):return False
+ return any(isinstance(i,dict) and i.get('state')=='HOLD'
+            and i.get('reason')=='SOURCE_TASK_FAILED'
+            and i.get('requires_action') is True and i.get('quarantined_by_operator') is False
+            and i.get('retry_exhausted') is False and i.get('automatic_retry_limit')==3
+            and type(i.get('automatic_retries_used')) is int and 0<=i['automatic_retries_used']<3
+            for i in incidents)
+
 def park_review_only(row):
  # Park only the ordinary work. Keep the source status, failure records, and
  # original proofs. Acknowledgements must agree on both ends before parking.
@@ -55,8 +71,7 @@ def park_review_only(row):
  fields=(*ORDINARY_CASE_STATES,'HOLD','PUBLISHED')
  if type(counts) is not dict or any(type(counts.get(k)) is not int or counts[k]<0 for k in fields):return False
  if not counts['HOLD'] or any(counts[k] for k in ORDINARY_CASE_STATES):return False
- # The source uses this exact reason only when every case is PUBLISHED or
- # HOLD, and overrides it if any HOLD needs an automatic resource retry.
+ if retrying_source_read(status):return False
  published={child['grant_id'] for child in status.get('published',[])}
  acks=set(status.get('delivery',{}).get('acknowledged_grants',[]))
  if len(published)!=counts['PUBLISHED'] or published!=set(row.get('batches',{})) or published!=acks:return False
@@ -74,23 +89,49 @@ def read_client_snapshot(path,limit=2*1024**2):
   except CohortDenied as error:
    if str(error)!='UNTRUSTED_FILE' or attempt==2:raise
 
-def configured_grants(c, endpoints=None):
+def _binding_identity(path):
+ info=path.lstat()
+ if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_mode&0o022
+     or info.st_size>GRANT_STATE_LIMIT):
+  raise CohortDenied('UNTRUSTED_FILE')
+ return (info.st_dev,info.st_ino,info.st_size,info.st_ctime_ns,info.st_mtime_ns)
+
+@lru_cache(maxsize=2)
+def _binding_index(path,identity,scope_json,with_routes):
+ # The daemon owns this directory and writes snapshots by atomic replacement.
+ # Only parse/bind IDs here. No credential, lease or decision is cached.
+ c=json.loads(scope_json)
+ endpoints={}
  grants=dict(c['grants'])
- if not c.get('cohorts'):return grants
- path=Path(c['state'])/'cohort-grants.json'
- if not path.exists():return grants
  value=read_client_snapshot(path,GRANT_STATE_LIMIT)
  if type(value)!=dict or len(value)>128000:raise ValueError('invalid_grant')
  for gid,row in value.items():
   identifier(gid);identifier(row['export_id']);cid=identifier(row['cohort_id'])
   if cid not in c['cohorts'] or row['project_id']!=c['cohorts'][cid]['project_id']:raise ValueError('invalid_grant')
   if gid in grants and grants[gid]!=row['export_id']:raise ValueError('invalid_grant')
-  if endpoints is not None:
+  if with_routes:
    endpoint=cohort_endpoint(c,c['cohorts'][cid])
    if gid in c['grants'] and endpoint!=c['server']:raise ValueError('invalid_grant')
    endpoints[gid]=endpoint
   grants[gid]=row['export_id']
- return grants
+ return grants,endpoints
+
+def configured_grants(c, endpoints=None):
+ if not c.get('cohorts'):return dict(c['grants'])
+ path=Path(c['state'])/'cohort-grants.json'
+ # Derive the key anew from the current protected config, including all
+ # route and project bindings. Never return an index across a replacement.
+ scope=json.dumps({k:c.get(k) for k in ('server','cohorts','grants')},sort_keys=True)
+ for _ in range(3):
+  try:identity=_binding_identity(path)
+  except FileNotFoundError:return dict(c['grants'])
+  grants,routes=_binding_index(path,identity,scope,endpoints is not None)
+  try:
+   if _binding_identity(path)!=identity:continue
+  except FileNotFoundError:continue
+  if endpoints is not None:endpoints.update(routes)
+  return grants.copy()
+ raise CohortDenied('UNTRUSTED_FILE')
 
 class CohortFollower:
  def __init__(self,queue):

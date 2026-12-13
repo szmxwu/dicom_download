@@ -7,12 +7,15 @@ from src.research_export.cohort_delivery import policy,admission,reclaim,usage
 from src.research_export.fetch import Fetch
 from test_research_cohorts import cohort,start
 
-def test_qc_manifest_survives_source_retirement_and_keeps_approval_identity(tmp_path):
+@pytest.mark.parametrize(('validation','marker'),[
+ ('FORMAT_RECOVERY_QC_ONLY','format_recovery'),
+ ('FORMAT_PARTIAL_QC_ONLY','partial_publication'),
+])
+def test_qc_manifest_survives_source_retirement_and_keeps_approval_identity(tmp_path,validation,marker):
  export_id='b'*32;artifact_id='a'*32
  safe={
   'export_id':export_id,'project_id':'breast_cancer',
-  'authorization':{'validation':'FORMAT_RECOVERY_QC_ONLY',
-                   'format_recovery':{'requires_project_review':True}},
+  'authorization':{'validation':validation,marker:{'requires_project_review':True}},
   'artifacts':[{'artifact_id':artifact_id,'format':'.nii.gz','publication_role':'QC_ONLY'}],
   'excluded_files':[{'reason':'constant_nifti'}],
  }

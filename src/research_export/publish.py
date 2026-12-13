@@ -12,6 +12,19 @@ POLICY='research-v1'
 EXTENSIONS=('.nii.gz','.nii','.npz','.png','.xlsx')
 NUMERIC_FIELDS={'Rows','Columns','SliceThickness','PixelSpacing','WindowCenter','WindowWidth','KVP','XRayTubeCurrent','ExposureTime','Exposure','InstanceNumber','SeriesNumber','Low_quality','FileIndex','TotalFilesInSeries','FilesReadForMetadata','SliceLocation','ImagePositionPatient','ImageOrientationPatient'}
 CATEGORICAL={'Modality':{'CT','MR','DX','CR','DR','MG','OT'},'BodyPartExamined':{'HEAD','CHEST','ABDOMEN','PELVIS','SPINE','KNEE','ANKLE','WRIST','ELBOW','HIP','SHOULDER','FOOT','HAND','SKULL','NECK','LIMB'}}
+BREAST_DIRECT_IDENTITY_FIELDS={
+ 'name','patientname','patientnames','patientsname','otherpatientnames','patientbirthname',
+ 'patientmotherbirthname','姓名','患者姓名','病人姓名',
+ 'phone','phonenumber','telephone','telephonenumber','patientphone','patientphonenumber',
+ 'patienttelephone','patienttelephonenumber','patienttelephonenumbers','patientstelephonenumbers',
+ 'mobile','mobilephone','patientmobile','电话','电话号码','联系电话','患者电话','患者联系电话',
+ '家庭电话','手机','手机号','手机号码',
+ 'identitycard','identitycardnumber','idcard','idcardnumber','nationalid','nationalidnumber',
+ 'patientidentitycard','patientidcard','patientnationalid','nationalidno','身份证','身份证号','身份证号码',
+ 'address','homeaddress','patientaddress','patientsaddress','patienthomeaddress',
+ '住址','家庭住址','家庭地址','患者住址','患者地址','现住址','通讯地址',
+}
+PARTIAL_QC_VALIDATION='FORMAT_PARTIAL_QC_ONLY'
 MR_AUXILIARY_FORMAT_REJECTIONS={'constant_nifti','unsupported_nifti_pixel_type','constant_preview_requires_review'}
 QC_RECOVERY_FORMAT_REJECTIONS=MR_AUXILIARY_FORMAT_REJECTIONS|{
  'invalid_nifti','paired_nifti_unsupported','invalid_nifti_offset','nifti_payload_limit',
@@ -110,27 +123,42 @@ def clean_npz(src,dst,limit=None,min_free=0):
    arrays[name]=value
   with BoundedOutput(dst,limit,min_free) as out:np.savez_compressed(out,**arrays)
 
-def clean_excel(src,dst,subject,limit=None,min_free=0):
+def clean_excel(src,dst,subject,limit=None,min_free=0,*,breast_mri=False):
  with zipfile.ZipFile(src) as z:
   if sum(x.file_size for x in z.infolist())>64*1024**2:raise Rejected('xlsx_size_limit')
  book=load_workbook(src,read_only=True,data_only=False)
  out=Workbook();out.remove(out.active)
- identities={'PatientID':set(),'AccessionNumber':set()}
+ identities={'AccessionNumber':set()} if breast_mri else {'PatientID':set(),'AccessionNumber':set()}
+ excluded_columns=BREAST_DIRECT_IDENTITY_FIELDS|{'researchid'}
  try:
   for index,sheet in enumerate(book.worksheets):
    if sheet.sheet_state!='visible':continue
-   rows=sheet.iter_rows(values_only=True);head=next(rows,())
+   rows=sheet.iter_rows();head=tuple(cell.value for cell in next(rows,()))
    identity_indices=[(i,k) for i,k in enumerate(head) if k in identities]
-   keep=[(i,str(k)) for i,k in enumerate(head) if k in NUMERIC_FIELDS or k in CATEGORICAL]
+   if breast_mri:
+    keep=[(i,k) for i,k in enumerate(head) if isinstance(k,str) and k.strip()
+          and re.sub(r'[^\w]|_', '', k.casefold()) not in excluded_columns]
+   else:
+    keep=[(i,str(k)) for i,k in enumerate(head) if k in NUMERIC_FIELDS or k in CATEGORICAL]
    target=out.create_sheet('Metadata_'+str(index+1));target.append(['ResearchID']+[k for _,k in keep])
+   for cell in target[1]:cell.data_type='s'
    for number,row in enumerate(rows):
     if number>=100000:raise Rejected('xlsx_row_limit')
     for i,key in identity_indices:
-     if i<len(row) and row[i] is not None:identities[key].add(str(row[i]))
+     if i<len(row) and row[i].value is not None:identities[key].add(str(row[i].value))
      if len(identities[key])>1:raise Rejected('one_case_per_excel_required')
+    if breast_mri:
+     target.append([subject]+[row[i].value if i<len(row) else None for i,_ in keep])
+     for column,(i,_) in enumerate(keep,2):
+      if i>=len(row):continue
+      source_cell=row[i]
+      cell=target.cell(number+2,column)
+      if isinstance(cell.value,str):cell.data_type='s'
+      if source_cell.number_format:cell.number_format=source_cell.number_format
+     continue
     values=[subject]
     for i,key in keep:
-     v=row[i] if i<len(row) else None
+     v=row[i].value if i<len(row) else None
      if key in CATEGORICAL:v=v if isinstance(v,str) and v in CATEGORICAL[key] else None
      elif v is not None:
       if isinstance(v,(int,float)) and not isinstance(v,bool):pass
@@ -155,6 +183,8 @@ def publish(source,review,root,project,key,max_output_bytes=20*1024**3,min_free_
  from .source_contract import Authorization
  source=Path(source).resolve();root=Path(root);authorization=review if isinstance(review,Authorization) else None
  recovery=authorization is not None and authorization.format_recovery
+ breast_mri=authorization is not None and project=='breast_cancer' and authorization.s['profile']=='nifti-v1'
+ partial=False
  if authorization is not None:files,provenance=authorization.prepare(source,project)
  else:
   files=review.get('files',[])
@@ -187,13 +217,15 @@ def publish(source,review,root,project,key,max_output_bytes=20*1024**3,min_free_
     if suffix.startswith('.nii'):clean_nifti(src,path,remaining,min_free_bytes,nifti_compresslevel)
     elif suffix=='.npz':clean_npz(src,path,remaining,min_free_bytes)
     elif suffix=='.png':clean_png(src,path,remaining,min_free_bytes)
-    else:clean_excel(src,path,subject,remaining,min_free_bytes)
+    else:clean_excel(src,path,subject,remaining,min_free_bytes,breast_mri=breast_mri)
    except (UnidentifiedImageError,InvalidFileException,zipfile.BadZipFile,gzip.BadGzipFile,EOFError,struct.error,ValueError) as error:
     if isinstance(error,OutputLimit):raise
     code=str(error) if isinstance(error,Rejected) else 'format_decode_rejected'
-    if ((recovery and suffix in {'.nii','.nii.gz','.png'} and code in QC_RECOVERY_FORMAT_REJECTIONS)
-        or (auxiliary is not None and code in MR_AUXILIARY_FORMAT_REJECTIONS)):
+    known_auxiliary=auxiliary is not None and code in MR_AUXILIARY_FORMAT_REJECTIONS
+    recoverable_image=suffix in {'.nii','.nii.gz','.png'} and code in QC_RECOVERY_FORMAT_REJECTIONS
+    if known_auxiliary or ((recovery or breast_mri) and recoverable_image):
      rejection=code
+     partial=partial or (breast_mri and not recovery and not known_auxiliary)
     else:
      if authorization is not None and not isinstance(error,Rejected):raise Rejected('format_decode_rejected') from None
      raise
@@ -226,9 +258,14 @@ def publish(source,review,root,project,key,max_output_bytes=20*1024**3,min_free_
   manifest={'export_id':export,'project_id':project,'version':1,'policy_version':POLICY,'publisher_sha256':digest(Path(__file__)),'case_count':len(subjects),'created_at':int(time.time()),'artifacts':artifacts}
   if authorization is not None:
    authorization.assert_current()
-   validation='FORMAT_RECOVERY_QC_ONLY' if recovery else ('FORMAT_REBUILD_WITH_AUXILIARY_EXCLUSIONS' if excluded else 'FORMAT_REBUILD_AND_SHA_PASSED')
+   validation='FORMAT_REBUILD_AND_SHA_PASSED'
+   if recovery:validation='FORMAT_RECOVERY_QC_ONLY'
+   elif partial:validation=PARTIAL_QC_VALIDATION
+   elif excluded:validation='FORMAT_REBUILD_WITH_AUXILIARY_EXCLUSIONS'
    manifest['authorization']=dict(provenance,validation=validation)
-  if recovery:
+  if partial:
+   manifest['authorization']['partial_publication']={'requires_project_review':True}
+  if recovery or partial:
    for artifact in artifacts:artifact['publication_role']='QC_ONLY'
    manifest['excluded_files']=excluded
   elif excluded:

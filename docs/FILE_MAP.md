@@ -1,3 +1,11 @@
+2026-12-13，[217 自动按需取图](H217_POOLED_DISPATCH_20261213.md)的控制程序、签发和接收差异、隔离测试及技能在 `deploy/research_export/control/pool/`。客户端跟随修复位于 `src/research_export/cohort_fetch.py` 和 `test/test_follow_state_resilience.py`。
+
+2026-12-13，`src/research_export/fetch.py` 和 `test/test_research_manifest.py` 定义已签收清单的核验与只读查询。[历史交付](H217_BREAST_MANIFEST_READBACK_20261213.md)
+
+## 217 研究交付（2026-12-13）
+
+`src/research_export/queue.py` 在持久化接收队列选取下一项，`cohort_fetch.py` 维护来源绑定、跟随与双端确认。`test/test_fetch_turns.py` 覆盖轮转、恢复、登记变化和文件保护。工作簿核验由 217 的 research-workbook 与 211 的签发服务协作。[接收调度与补件](H217_DELIVERY_TURNS_20261213.md)
+
 [研究 CT 源端取证](RESEARCH_CT_CAPTURE.md) 说明 `src/research_export/ct_capture_bridge.py`、本机 Web、转换清理和发布回执的接入及验证入口。
 
 2026-12-10，`src/research_export/capture_delivery.py` 负责在现有直连网关发布和收取固定范围的签名补采回执。217 使用 `deploy/research_export/research-fetch-ct-capture.timer`，实机范围和配置见[自动收取](RESEARCH_CT_CAPTURE.md#直连补采回执自动收取)。
@@ -24,7 +32,8 @@
 ## 217研发与193项目维护
 
 - `H217_MIGRATION_AND_PROJECT_OPS_20261112.md`：目录、凭据边界、发布流程及验收/未覆盖项。
-- `deploy/project_ops/server.py`：安装到193项目之外的冻结强制入口，固定操作/安全解析/版本签名/后台与恢复。
+- `deploy/project_ops/server.py` 安装在 193 项目之外，负责固定操作、隔离解析、签名发布、服务身份与双账本核验。见[发布工具验收](H193_RELEASE_AND_CMOVE_20261213.md)。
+- `deploy/a800/relay_audit.py` 在 RH72 限时核对 5002 入站和 1103 出站，`test/test_relay_audit.py` 覆盖握手、复位、重叠和采样边界。见[回传核查命令](H193_RELEASE_AND_CMOVE_20261213.md#限时复查)。
 - `deploy/project_ops/client.py`：217 `dicom193`；`publisher.py`：211 root签发固定版本，不含193管理口令。
 - `deploy/project_ops/skill/SKILL.md`及`test/test_project_ops.py`：维护技能与路径/签名/恢复/保密反例。
 - `MIGRATION_MANIFEST_20261112.json`：217导入基线及SSD/HDD映射，不含原始.env。
@@ -42,7 +51,11 @@
 
 `src/research_export/batch_pipeline.py`：root有限策略、来源任务归属、缓存最坏预留、空闲及空载失败窗口恢复；`cohort_worker.py`：每cohort处理名额及受限线程池；`queue.py`：原子认领/单grant流；`cohort_fetch.py`：5秒跟随、低频租约和只读状态重查。`test/test_batch_pipeline.py`及[部署说明](H217_BATCH_PIPELINE_20261109.md)。
 
-## 2026-10-23当前：v4已部署193生产
+## 2026-12-13 Web 取图与验收
+
+193 使用 `dicom193-managed.service`，A800 使用 `dicom-download-a800`，136 经签名 Web 发布。通过 `/api/queue/status` 核对 `pacs_retrieval_version=2`。检查下载完整性时结合 `result.retrieval`、`result.retrieval_errors` 与 `conversion_errors`。参见[旧包定位与验收](PACS_RETRIEVAL_COMPLETENESS_20261213.md)和[新版索引排除与补取统计](H193_RELEASE_AND_CMOVE_20261213.md)。
+
+## 2026-10-23 v4 部署历史
 
 生产当前为`wmx@192.0.0.193:/home/wmx/work/dicom_download_prod`，解释器`/opt/ia-runtime/bin/python3.12`，5005；研究双3090迁188。旧下方yusi／work2路径及“尚未部署v3”是历史。**v4完整CT源集合补丁已于2026-10-23部署193并重启**（PID 2223784，队列空闲窗口，v3备份在`backups/pre_v4_20261023_convert_constants.tar.gz`；部署后生产解释器核心回归131通过／0失败／0跳过含eventlet专项），详见[K13续](KNOWN_ISSUES.md)与[v4交接](CT_GEOMETRY_V4_COMPLETENESS_HANDOFF_20261023.md)。**136仍待手动更新**。
 
@@ -52,15 +65,19 @@
 src/
 ├── __init__.py              # 导出 ClientConfig, SeriesInfo, WorkflowResult, DICOMDownloadClient
 ├── models.py                # 数据类
-├── client/unified.py        # DICOMDownloadClient 主编排器（PACS 操作/工作流/线程管理）
+├── client/
+│   ├── unified.py           # DICOMDownloadClient 查询计划、重连与重试、工作流和线程管理
+│   └── retrieval.py         # C-FIND/C-MOVE 终态、双模型 IMAGE 索引、逐实例 C-STORE 核验（D51/D53）
 ├── core/
-│   ├── organize.py          # 按序列整理 DICOM（含自己的 _is_derived_series 副本，见 DECISIONS D1）
+│   ├── organize.py          # 上传筛选、已验收目录和最低文件数核对，兼容入口委托给 constants（D1）
+│   ├── series_filter.py     # 实例角色、科研体积完整性、定位像和西门子 MOSAIC 识别（D57）
 │   ├── convert.py           # DICOM → NIfTI/NPZ（dcm2niix + python 回退；转换时方位/灰度探针修正）
 │   ├── metadata.py          # DICOM tag 提取 → Excel
 │   ├── qc.py                # 图像质量控制（模态阈值；方位/灰度启发式已退役，见 D11/D12）
 │   ├── fix_nifti.py         # NIfTI 方位/灰度自动修正
 │   ├── preview.py           # PNG 预览（保持长宽比；窗口不信任校验，见 D13/D14）
 │   ├── mr_clean.py          # MR 序列分类（规则在 mr_clean_config.json）
+│   ├── mr_stacks.py         # 普通 MR 分组、逐张回读、科研体积与 MOSAIC 解包校验（D55、D57）
 │   └── constants.py         # 过滤关键词/例外表/白名单/非图像模态/模态同义词/规则指纹
 ├── web/app.py               # Flask + SocketIO：任务队列（`MAX_CONCURRENT_TASKS` env，默认3；冗余线程+3h看门狗）、REST API、清理守护
 ├── cli/download.py          # HTTP API 批量客户端（4 级流水线，串行模式重叠提交与本地下载）
@@ -69,8 +86,8 @@ src/
 └── utils/
     ├── offload.py           # run_cpu_bound（eventlet tpool 卸载）+ fix_logging_locks_for_eventlet
     ├── memory.py            # 跨任务转换/预览/QC 重内存闸门（green 工作流边界，D25）
-    ├── packaging.py         # 结果 ZIP 打包
-    └── cache.py             # PACS 结果磁盘缓存（LRU，自管理，清理守护不得触碰）
+    ├── packaging.py         # 单检查输出核验、原子写 ZIP、批量合并成功检查
+    └── cache.py             # PACS 计划摘要、取图回执和磁盘缓存（LRU 自管理，清理守护不得触碰）
 ```
 
 ## 配置文件
@@ -84,23 +101,24 @@ src/
 
 | 文件/区域 | 风险 | 必读 |
 |-----------|------|------|
-| `constants.py` 过滤规则 | 误杀诊断序列（iDose/全脊柱/Mindray DERIVED 事故） | D1–D7, X1–X4 |
-| `unified.py` C-STORE 落盘 | preamble 缺失 → 整序列慢速回退；失败码 → PACS 中止 C-MOVE | D2, D9, X3 |
+| `constants.py`、`series_filter.py` 过滤规则 | 误杀诊断序列、混杂卷、MOSAIC 层数及顺序 | D1–D7, D57, X1–X4, X26 |
+| `retrieval.py` 索引与 C-STORE 落盘 | 过滤误排、preamble 缺失、过滤返回失败码、重复或错投实例导致漏图 | D2, D9, D51, D53, X3 |
+| `unified.py` 取图与 `packaging.py` 打包 | 断线漏掉后续序列、失败检查被打包或缓存，回归在 `test/test_pacs_retrieval.py` | D8, D24, D51, D53, X20, X22 |
 | `unified.py` 任何 `join(timeout)` / CPU 密集段 | eventlet BaseException / hub 冻结 | D19 |
 | `app.py` 任务队列 | 槽位泄漏、end_time 遗漏、双实例 | D17, D18, D20 |
 | `preview.py` 窗口/极性/懒重定向 | 厂商标签说谎；轴交换+翻转时读错切片；整卷 canonical 内存峰值 | D13, D14, D25, X10–X13, X19 |
 | `qc.py` 方位/灰度/抽样 | 盲改会产生静默数据破坏；NaN 抽样顺序和缩放影响 QC 口径 | D11, D12, D25, X8, X9, X14, X19 |
 | `memory.py` / 重处理边界 | green 锁跨真实线程、槽位泄漏、低内存叠加或饿死 | D19, D25 |
-| `cache.py` / 磁盘清理 | 38GB 缓存误删、新任务 ZIP 被清 | D10, X5, X6 |
+| `cache.py` / 磁盘清理 | 缓存误删、新任务 ZIP 被清、旧包冒充完整检查 | D10, D51, X5, X6 |
 
 ## 运维要点速查
 
 - 2026-10-02方向事件补丁：已复现超过1,024层的转换器提前返回；本地`convert.py`、`unified.py`、`metadata.py`与v3缓存几何版本及完整真实17导出重放已验证，本地46通过/2环境专项跳过、193独立运行环境48通过/0跳过，**136/193生产尚未部署**。见KNOWN_ISSUES K13；不要把本地修复误报为生产已生效。
 
-- 生产 193：`yusi@192.0.0.193:~/work2/dicom_download`，conda `/home/yusi/anaconda3`，rsync 同步 + 精确 kill 重启（D20）
-- 生产 136：Windows 单机，只能用户手动更新，curl 需 `--noproxy '*'`
-- 排障：193 上 `~/py-spy`（sudo）dump 全线程栈定位冻结点
-- 日志：`logs/app.log`（INFO 级；提交审计含 IP+options）
+- 193 的生产目录为 `/opt/dicom193-app`。维护先查 `dicom193 status` 和 `dicom193 check`，按[签名发布与双账本核验](H193_RELEASE_AND_CMOVE_20261213.md)操作。旧开发目录和手工启动方式已退役。
+- 136 已迁至 Ubuntu。5005 通过 211 签名 Web 更新，确认 `APPLIED` 和运行版本。研究 worker 单独发布，需要控制台启用。见[维护流程](../deploy/project_ops/skill/SKILL.md)。
+- A800 的 Web 与研究 worker 是独立容器。核对 Web 队列和未导入结果后只切换相关组件。72 负责通用 TCP 转发。
+- 原机排障使用任务状态和 `logs/app.log`，日志可能包含患者标识。只对外提供去标识化统计。
 
 - 2026-10-02：生产几何v3剩余验收已移交[具体交接清单](CTA_GEOMETRY_V3_PRODUCTION_ACCEPTANCE_HANDOFF_20261002.md)，下载空闲时实施；不阻塞CT_YOLO存量数据清理与主线。
 

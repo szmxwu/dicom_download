@@ -18,6 +18,8 @@ from typing import Dict, List, Any, Optional, Tuple
 
 import numpy as np
 import nibabel as nib
+from src.core.constants import is_overlay_output
+from src.core.mr_semantics import parse_multivalue
 from src.core.fix_nifti import fix_nifti_file
 from src.core.volume_io import seekable_nifti
 
@@ -204,7 +206,7 @@ class QCConfig:
         Returns:
             Dict[str, float]: 所有阈值的字典
         """
-        result = self.DEFAULT_THRESHOLDS.copy()
+        result = self._config['DEFAULT'].copy()
         modality = modality.upper() if modality else 'DEFAULT'
         
         # 应用硬编码的模态默认值
@@ -218,12 +220,15 @@ class QCConfig:
         return result
 
 
-# 全局配置实例
-_qc_config = QCConfig()
+# Web imports this module before load_dotenv(). Read settings at first use.
+_qc_config = None
 
 
 def get_qc_config() -> QCConfig:
     """获取全局QC配置实例"""
+    global _qc_config
+    if _qc_config is None:
+        _qc_config = QCConfig()
     return _qc_config
 
 
@@ -231,6 +236,38 @@ def reset_qc_config():
     """重置QC配置（主要用于测试）"""
     global _qc_config
     _qc_config = QCConfig()
+
+
+def _count_runs_4_connected(mask):
+    """Count four-connected components with one row of live interval labels."""
+    finished = 0
+    previous = ()
+    for row in mask:
+        edges = np.flatnonzero(np.diff(row, prepend=False, append=False))
+        parents = list(range(len(previous) + len(edges) // 2))
+
+        def root(i):
+            while parents[i] != i:
+                parents[i] = parents[parents[i]]
+                i = parents[i]
+            return i
+
+        current = []
+        left = 0
+        for start, end in edges.reshape(-1, 2):
+            label = len(previous) + len(current)
+            while left < len(previous) and previous[left][1] <= start:
+                left += 1
+            k = left
+            while k < len(previous) and previous[k][0] < end:
+                parents[root(previous[k][2])] = label
+                k += 1
+            current.append((start, end, label))
+        active = {}
+        previous_labels = {root(i) for _, _, i in previous}
+        previous = [(a, b, active.setdefault(root(i), index)) for index, (a, b, i) in enumerate(current)]
+        finished += len(previous_labels.difference(active))
+    return finished + len({label for _, _, label in previous})
 
 
 def is_segmentation_mask(
@@ -307,16 +344,23 @@ def is_segmentation_mask(
         top_threshold = max_val - 0.01 * (max_val - min_val)
         top_value_mask = slice_data > top_threshold
 
-        from scipy import ndimage
-        labeled_array, num_components = ndimage.label(top_value_mask)
-
         # 判断是否为分割图
         # 分割掩码必为近二值图（极少唯一值）；真实 X 光片即使存在大片直接曝光区
         # （近最大值、单连通域），灰度分布也是连续的，用唯一值计数排除这类误报
         n_unique = len(np.unique(slice_data))
         has_bright_area = bright_ratio > bright_threshold
-        is_continuous = num_components <= max_components_threshold
         is_near_binary = n_unique <= 64
+        try:
+            from scipy import ndimage
+        except ImportError:
+            # The A800 Web image omits SciPy. Avoid a Python pass for a
+            # diagnostic grayscale image which cannot be a mask anyway.
+            if not is_near_binary or not has_bright_area:
+                return False, {'unique_count': n_unique, 'has_bright_area': has_bright_area}
+            num_components = _count_runs_4_connected(top_value_mask)
+        else:
+            _, num_components = ndimage.label(top_value_mask)
+        is_continuous = num_components <= max_components_threshold
         is_seg = has_bright_area and is_continuous and is_near_binary
 
         details = {
@@ -436,7 +480,7 @@ def assess_image_quality(dcm, modality: Optional[str] = None) -> ImageQualityRes
         pixel_data = dcm.pixel_array.astype(np.float32)
         pixel_data = _apply_rescale(pixel_data, dcm)
         pixel_data = _apply_photometric(pixel_data, dcm)
-        return assess_image_quality_from_array(pixel_data, modality)
+        return assess_image_quality_from_array(pixel_data, modality, image_type=getattr(dcm, 'ImageType', None))
     except Exception as e:
         return ImageQualityResult(
             is_low_quality=True,
@@ -448,7 +492,8 @@ def assess_image_quality(dcm, modality: Optional[str] = None) -> ImageQualityRes
 def assess_image_quality_from_array(
     pixel_data: np.ndarray,
     modality: Optional[str] = None,
-    rescale: Optional[Tuple[float, float]] = None
+    rescale: Optional[Tuple[float, float]] = None,
+    *, image_type=None
 ) -> ImageQualityResult:
     """
     从像素数组评估图像质量
@@ -464,6 +509,7 @@ def assess_image_quality_from_array(
         pixel_data: 像素数据数组
         modality: 模态代码 (CT, MR, DX, etc.)，用于选择不同阈值
         rescale: 可选的 (slope, intercept)，仅对统计样本和中间层应用缩放
+        image_type: DICOM ImageType 原始值。只对明确标识的定量图使用专用判据
 
     Returns:
         ImageQualityResult: 质量评估结果
@@ -560,8 +606,17 @@ def assess_image_quality_from_array(
         if modality == 'MR':
             # MR 信号为任意单位，绝对阈值会造成大量误报（实测正常 MR 72% 被误判），
             # 改用相对阈值：DR 相对 p98、std 相对 mean、唯一值用绝对计数。
-            dr_threshold = max(2.0, thresholds.get('dynamic_range_rel_min', 0.01) * abs(p98))
-            std_threshold = max(0.5, thresholds.get('std_rel_min', 0.005) * abs(mean_val))
+            fields = set(parse_multivalue(image_type))
+            is_volume = pixel_data.ndim >= 3 and min(pixel_data.shape[:3]) > 1
+            # EADC is stored as either integer display values or fractions of 1.
+            # Keep relative thresholds and the distinct-value check in both encodings.
+            fractional = (is_volume and 'EADC' in fields and 'TTP' not in fields
+                          and flat.min() >= -.01 and flat.max() <= 1.01)
+            dr_floor, std_floor = (.002, .0005) if fractional else (2., .5)
+            if fractional:
+                metrics['mr_qc_profile'] = 'fractional_eadc'
+            dr_threshold = max(dr_floor, thresholds.get('dynamic_range_rel_min', 0.01) * abs(p98))
+            std_threshold = max(std_floor, thresholds.get('std_rel_min', 0.005) * abs(mean_val))
             if dynamic_range < dr_threshold:
                 reasons.append(QualityReasons.DYNAMIC_RANGE_LOW)
                 metrics['dynamic_range_threshold'] = round(dr_threshold, 2)
@@ -569,6 +624,19 @@ def assess_image_quality_from_array(
                 reasons.append(QualityReasons.CONTRAST_LOW)
                 metrics['std_threshold'] = round(std_threshold, 2)
             unique_count_min = thresholds.get('unique_count_min', 32.0)
+            # The audited 12-bit TTP maps encode discrete peaks and a dominant
+            # 4095 background. Check the foreground separately. Sparse artifacts,
+            # single-valued data and binary overlays must still trigger QC.
+            if is_volume and 'TTP' in fields and 'EADC' not in fields and 5 <= unique_count < unique_count_min:
+                foreground = flat[(flat > 0) & (flat < 4095)]
+                if flat.max() == 4095 and flat.size * .5 < np.count_nonzero(flat == 4095):
+                    _, counts = np.unique(foreground, return_counts=True)
+                    populated = np.count_nonzero(counts >= foreground.size * .05)
+                    if (foreground.size >= flat.size * .05 and populated >= 4
+                            and np.partition(counts, -2)[-2] >= foreground.size * .10):
+                        unique_count_min = 5
+                        metrics['mr_qc_profile'] = 'discrete_ttp'
+                        metrics['populated_peak_bins'] = int(populated)
             if unique_count < unique_count_min:
                 reasons.append(QualityReasons.COMPLEXITY_LOW)
                 metrics['unique_count_threshold'] = unique_count_min
@@ -945,10 +1013,11 @@ def assess_converted_file_quality(
                 except Exception:
                     pass
         
+        image_type = (dicom_metadata or {}).get('ImageType')
         rescale = None
         if filepath.endswith('.npz'):
             data = _npz_quality_data(filepath)
-            result = assess_image_quality_from_array(data, modality, rescale=rescale)
+            result = assess_image_quality_from_array(data, modality, rescale=rescale, image_type=image_type)
             # NPZ 文件不受 dcm2niix bug 影响
             orientation_error = False
 
@@ -956,7 +1025,7 @@ def assess_converted_file_quality(
             img = nib.load(filepath)
             with seekable_nifti(img) as source:
                 data, rescale = _nifti_data_and_rescale(source)
-                result = assess_image_quality_from_array(data, modality, rescale=rescale)
+                result = assess_image_quality_from_array(data, modality, rescale=rescale, image_type=image_type)
 
             # 检测NIfTI方向错误（dcm2niix bug）
             orientation_error = False
@@ -1074,8 +1143,8 @@ def _summarize_reasons(results: List[ImageQualityResult], total_files: int) -> s
     low_count = sum(1 for r in results if r.is_low_quality)
     ratio = low_count / max(1, len(results))
     
-    # Get top 3 most common reasons
-    top_reasons = reason_counter.most_common(3)
+    # Report every triggered rule, including a fourth simultaneous finding.
+    top_reasons = reason_counter.most_common()
     reason_parts = [f"{REASON_DESCRIPTIONS.get(r, r)}:{count}" for r, count in top_reasons]
     
     return f"{ratio*100:.0f}% files with issues - " + ", ".join(reason_parts)
@@ -1104,6 +1173,7 @@ def assess_series_quality_converted(
             - qc_sample_indices: 抽样检查的索引列表
     """
     try:
+        converted_files = [f for f in converted_files if not is_overlay_output(f)]
         total = len(converted_files)
         if total == 0:
             return {

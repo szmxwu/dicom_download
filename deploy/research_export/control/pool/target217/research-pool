@@ -1,0 +1,171 @@
+#!/usr/bin/python3 -I
+"""Submit one explicitly pooled list to 211 and read the signed aggregate."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+PROJECTS=('CT_YOLO','X-ray_YOLO','MR_YOLO','breast_cancer','radiology-corpus-db','reportQC_v2','NLP','platform')
+SITES=('dicom193','dicom136','dicoma800')
+PUBLIC=Path('/usr/local/share/research-pool/issuer-public.pem')
+GRANTS=Path('/home/research-dev/ops-status/dicom-cohorts')
+APPROVALS=GRANTS.parent/'research-approvals'
+GIB=1024**3
+
+
+def check(condition,code):
+    if not condition:raise ValueError(code)
+
+
+def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+def sha(x):return hashlib.sha256(x).hexdigest()
+
+
+def unique(items):
+    d=dict(items)
+    check(len(items)==len(d),'DUPLICATE_FIELD')
+    return d
+
+
+def regular(p,private=True):
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        st=os.fstat(fd)
+        check(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and 0<st.st_size<=4*1024**2
+              and (not private or (st.st_uid==os.geteuid() and not (st.st_mode&0o077))),'PRIVATE_FILE_REQUIRED')
+        body=stream.read(4*1024**2+1)
+        check(len(body)==st.st_size,'INPUT_CHANGED')
+        return body
+
+
+def decode(raw):return json.loads(raw,object_pairs_hook=unique)
+
+
+def validate_cases(cases,sites):
+    check(type(cases) is list and len(sites)<=len(cases)<=1000*len(sites),'LIST_SIZE')
+    seen=set();ids=set()
+    for c in cases:
+        check(type(c) is dict and set(c)=={'case_id','accession'} and
+              type(c['case_id']) is str and re.fullmatch('[0-9a-f]{32}',c['case_id']) and
+              type(c['accession']) is str and re.fullmatch('[a-zA-Z0-9_.-]{1,80}',c['accession']),
+              'INVALID_CASE')
+        check(c['case_id'] not in ids and c['accession'].casefold() not in seen,'DUPLICATE_CASE')
+        ids.add(c['case_id']);seen.add(c['accession'].casefold())
+
+
+def build(project,sites,cases,now,hours=168,case_gib=1,profile='nifti-v1'):
+    check(2<=len(sites)<=3 and len(set(sites))==len(sites) and set(sites)<=set(SITES),'SOURCES')
+    check(project in PROJECTS and profile in ('nifti-v1','npz-v1') and
+          type(hours) is int and 1<=hours<=335 and type(case_gib) is int and 1<=case_gib<=8,'SCOPE')
+    validate_cases(cases,sites)
+    parts=[]
+    for i,site in enumerate(sites):
+        selected=cases[i::len(sites)]
+        body=canonical({'cases':selected})
+        request=dict(source_id=site,profile=profile,case_count=len(selected),
+            selected_cases_sha256=sha(body),not_before=now-60,expires_at=now+hours*3600,
+            max_case_bytes=case_gib*GIB,min_free_bytes=50*GIB,max_source_bytes=64*GIB,
+            max_published_bytes=32*GIB,max_download_bytes=48*GIB,review_required=True,
+            purpose='One pooled research download with one conditional source failover')
+        parts.append(dict(request=request,cases_base64=base64.b64encode(body).decode()))
+    payload={'project_id':project,'dispatch':'pool-v1','sources':parts}
+    return canonical(dict(version=1,kind='dicom_register',payload={**payload,'origin_sha256':sha(canonical(payload))}))
+
+
+def plan_info(raw):
+    p=decode(raw);body=p['payload']
+    check(p['kind']=='dicom_register' and p['version']==1 and body['dispatch']=='pool-v1'
+          and body['project_id'] in PROJECTS and raw==canonical(p)
+          and body['origin_sha256']==sha(canonical({k:v for k,v in body.items() if k!='origin_sha256'})),
+          'INVALID_POOL_REQUEST')
+    sites=[];cases=[]
+    for item in body['sources']:
+        r=item['request'];site=r['source_id']
+        check(site in SITES and site not in sites,'SOURCE')
+        check(r['not_before']<=time.time()<r['expires_at'],'EXPIRED')
+        encoded=base64.b64decode(item['cases_base64'],validate=True)
+        check(r['selected_cases_sha256']==sha(encoded),'CASE_DIGEST')
+        part=decode(encoded)['cases']
+        check(r['case_count']==len(part),'CASE_COUNT')
+        sites.append(site);cases.extend(part)
+    check(len(sites)>=2,'SOURCES')
+    validate_cases(cases,sites)
+    return dict(request_id=sha(raw)[:32],project=body['project_id'],cases=len(cases),sites=sites)
+
+
+def submit(raw):
+    info=plan_info(raw)
+    with tempfile.TemporaryDirectory(prefix='.pool-',dir=Path.home()) as directory:
+        f=Path(directory)/('pool-'+info['request_id']+'.approval.json')
+        f.write_bytes(raw);f.chmod(0o600)
+        proc=subprocess.run(['/usr/local/bin/inbox211','send',str(f)],capture_output=True,timeout=100)
+        check(proc.returncode==0 and decode(proc.stdout).get('state')=='RECEIVED','RECEIPT_UNCERTAIN_USE_SAME_FILE')
+    return dict(**info,delivery='RECEIVED',approval='CHECK_211',action='status')
+
+
+def signed(p):
+    doc=decode(regular(p))
+    sig=base64.b64decode(doc.pop('signature'),validate=True)
+    load_pem_public_key(regular(PUBLIC,False)).verify(sig,canonical(doc))
+    return doc
+
+
+def status(rid):
+    check(re.fullmatch('[a-f0-9]{32}',rid),'REQUEST_ID')
+    path=GRANTS/('pool-'+rid+'.json')
+    if not path.exists():
+        msg=APPROVALS/(rid+'.json')
+        if not msg.exists():return dict(request_id=rid,state='NO_RECEIPT_YET')
+        doc=signed(msg)
+        check(doc['kind']=='approval-status' and doc['status']['request_id']==rid,'APPROVAL_ID')
+        s=doc['status']
+        return dict(request_id=rid,approval=s['state'],state='AWAITING_DISPATCH' if s['state']=='SUCCEEDED' else s['state'],reason=s['reason'])
+    doc=signed(path);st=doc['status']
+    check(doc['kind']=='pool-status-v1' and st['parent']==rid,'POOL_ID')
+    return dict(**st,revision=doc['revision'])
+
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    subs=parser.add_subparsers(dest='action',required=True)
+    prep=subs.add_parser('prepare',help='Create immutable private request without sending anything')
+    prep.add_argument('input',type=Path,help='JSON object with cases containing original case_id and accession')
+    prep.add_argument('output',type=Path)
+    prep.add_argument('--project',choices=PROJECTS,required=True)
+    prep.add_argument('--sources',nargs='+',choices=SITES,default=SITES)
+    prep.add_argument('--profile',choices=['nifti-v1','npz-v1'],default='nifti-v1')
+    prep.add_argument('--hours',type=int,default=168)
+    prep.add_argument('--case-gib',type=int,default=1)
+    send=subs.add_parser('submit',help='Submit the same private package again if a receipt is lost')
+    send.add_argument('package',type=Path)
+    get=subs.add_parser('status',help='Show the latest verified aggregate and child cohort identifiers')
+    get.add_argument('request_id')
+    args=parser.parse_args()
+    if args.action=='prepare':
+        obj=decode(regular(args.input,False));check(set(obj)=={'cases'},'INPUT_SHAPE')
+        raw=build(args.project,args.sources,obj['cases'],int(time.time()),args.hours,args.case_gib,args.profile)
+        info=plan_info(raw)
+        with args.output.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+        out=dict(**info,state='PREPARED')
+    elif args.action=='submit':out=submit(regular(args.package))
+    else:out=status(args.request_id)
+    print(json.dumps(out,sort_keys=True))
+
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        code=str(exc) if isinstance(exc,ValueError) and re.fullmatch('[A-Z_]{1,60}',str(exc)) else type(exc).__name__
+        print(json.dumps(dict(state='ERROR',reason=code)));sys.exit(2)
+

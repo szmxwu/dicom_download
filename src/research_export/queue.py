@@ -23,6 +23,12 @@ class DurableFetch(Fetch):
         self.shutdown = threading.Event()
         self.worker = None
         self.workers = []
+        # Only the daemon's protected grant bindings determine the turns.
+        # Job state, leases and ACKs stay durable. A restart only resets order.
+        self._turn = 0
+        self._served = {}
+        self._grant_snapshot = None
+        self._cohort_by_grant = {}
         # SQLite permits one writer. Coordinate our writer connections before
         # BEGIN IMMEDIATE so busy workers cannot starve a progress commit until
         # SQLite's timeout kills the daemon and interrupts every data stream.
@@ -49,8 +55,13 @@ class DurableFetch(Fetch):
             for (raw,) in db.execute("SELECT payload FROM jobs WHERE state='RUNNING' OR (state='SUCCEEDED' AND payload LIKE ?)", ('%"error"%',)).fetchall():
                 job = json.loads(raw)
                 if job['state']=='SUCCEEDED':
+                    # A nested historical diagnostic may also contain "error".
+                    # Opening the queue must not make it look newly delivered.
+                    if 'error' not in job:
+                        continue
                     job.pop('error',None)
-                    self.save(db,job)
+                    db.execute('UPDATE jobs SET payload=? WHERE job_id=?',
+                               (json.dumps(job), job['job_id']))
                 elif job['kind']=='artifact' or not job.get('expanded'):
                     job.update(state='QUEUED', next_at=0)
                     self.save(db, job)
@@ -191,14 +202,60 @@ class DurableFetch(Fetch):
                     job['state'] = 'FAILED' if job['failed'] else 'BLOCKED' if job['blocked'] else 'SUCCEEDED'
                 self.save(db, job)
 
+    def _turn_groups(self):
+        """Scheduling hints only. Every manifest and transfer still checks its grant."""
+        from .cohort_fetch import GRANT_STATE_LIMIT, read_client_snapshot
+        path = self.database.parent / 'cohort-grants.json'
+        try:
+            info = path.lstat()
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if stamp != self._grant_snapshot:
+                grants = read_client_snapshot(path, GRANT_STATE_LIMIT)
+                if type(grants) is not dict or len(grants) > 128000:
+                    return {}
+                self._cohort_by_grant = {
+                    gid: entry['cohort_id'] for gid, entry in grants.items()
+                    if type(entry) is dict and type(entry.get('cohort_id')) is str
+                    and re.fullmatch(ID, entry['cohort_id'])
+                }
+                self._grant_snapshot = stamp
+            return self._cohort_by_grant
+        except (OSError, ValueError):
+            # Legacy grants, including sites without cohorts, share one turn.
+            return {}
+
+    def _next_job(self, db, now):
+        # Called under the queue writer lock and BEGIN IMMEDIATE. Do not
+        # truncate to a FIFO prefix: an old batch can contain 10,000 files.
+        ready = db.execute(
+            "SELECT grant_id,MAX(batch_id IS NOT NULL),MIN(created_at) FROM jobs "
+            "WHERE state IN ('QUEUED','RETRY_WAIT') AND next_at<=? "
+            "AND grant_id NOT IN (SELECT grant_id FROM jobs WHERE kind='artifact' "
+            "AND state='RUNNING' AND grant_id IS NOT NULL) GROUP BY grant_id", (now,)
+        ).fetchall()
+        if not ready:
+            return None
+        groups = self._turn_groups()
+        # Rotate across cohorts, and inside each one finish an expanded
+        # delivery first so the source can reclaim its bounded cache.
+        def priority(item):
+            gid, expanded, oldest = item
+            return (self._served.get(groups.get(gid), 0), -expanded, oldest, gid)
+
+        gid = min(ready, key=priority)[0]
+        row = db.execute(
+            "SELECT payload FROM jobs WHERE grant_id=? AND state IN ('QUEUED','RETRY_WAIT') "
+            "AND next_at<=? ORDER BY batch_id IS NULL,created_at,job_id LIMIT 1", (gid, now)
+        ).fetchone()
+        self._turn += 1
+        self._served[groups.get(gid)] = self._turn
+        return row
+
     def run_once(self):
         self.aggregate()
         with self.write_db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT j.payload FROM jobs j WHERE j.state IN ('QUEUED','RETRY_WAIT') "
-                             "AND j.next_at<=? AND NOT EXISTS (SELECT 1 FROM jobs active "
-                             "WHERE active.grant_id=j.grant_id AND active.kind='artifact' AND active.state='RUNNING') "
-                             "ORDER BY j.created_at LIMIT 1", (time.time(),)).fetchone()
+            row = self._next_job(db, time.time())
             if not row:
                 return False
             job = json.loads(row[0])

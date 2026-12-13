@@ -27,6 +27,8 @@ H217 can stage a Windows136 update with `dicom136 stage`. Files arrive through t
 
 ## Restricted research exports
 
+For a new list that can run on two or three approved sources, use [research-pool](docs/H217_POOLED_DISPATCH_20261213.md) on 217. One approval covers scheduling and signed receipt tracking. Existing fixed cohorts retain their source bindings.
+
 `src/research_export` provides a separate mTLS artifact gateway and an identity-isolated download service for approved NIfTI/NPZ, metadata and PNG exports. Legacy PACS and administration APIs are not exposed through this gateway. Trusted-side publication requires a file-bound review and explicit dataset grants. The fetch service supports durable batches, automatic retry/resume and short access leases within a fixed approval of up to 14 days. See [deployment and usage](docs/H217_RESEARCH_EXPORT_DEPLOYMENT_20261030.md) for supported formats and limits.
 
 Fixed, administrator-registered cohorts with a bound source (`dicom193` or `dicom136`) can be acquired and converted by the trusted H193 worker, held for SHA-bound privacy/quality review, then published as immutable sub-batches and automatically fetched by H217. The research client uses only opaque cohort IDs; it cannot submit patient identifiers or arbitrary legacy API options. See [cohort workflow](docs/H217_RESEARCH_COHORT_WORKFLOW_20261105.md). Root-enabled rolling cohorts reclaim only their private scratch and publication copies after the durable H217 client confirms the exact SHA-verified sub-batch; see [rolling cache](docs/H217_ROLLING_CACHE_20261108.md).

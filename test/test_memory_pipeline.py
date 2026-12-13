@@ -2,8 +2,10 @@
 
 All fixtures are synthetic; no PACS or patient data is involved.
 """
+import os
 import threading
 import time
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 
 import nibabel as nib
@@ -288,8 +290,16 @@ def test_low_memory_defers_second_and_recovers(reset_memory_gate, monkeypatch):
     assert memory._heavy_reserved_gb == 0
 
 
-def test_cgroup_uses_tightest_ancestor_headroom(tmp_path):
-    group = tmp_path / 'parent' / 'web.service'
+@pytest.fixture
+def cgroup_root(tmp_path, monkeypatch):
+    # The group name comes from Linux /proc. Keep the backing files on the host.
+    if os.name == 'nt':
+        monkeypatch.setattr(memory, 'Path', PurePosixPath)
+    return tmp_path
+
+
+def test_cgroup_uses_tightest_ancestor_headroom(cgroup_root):
+    group = cgroup_root / 'parent' / 'web.service'
     group.mkdir(parents=True)
     gib = 1024**3
     for folder, used, high, maximum in (
@@ -298,8 +308,8 @@ def test_cgroup_uses_tightest_ancestor_headroom(tmp_path):
     ):
         for key, value in {'memory.current': used, 'memory.high': high, 'memory.max': maximum}.items():
             (folder / key).write_text(str(value if value == 'max' else value*gib))
-    assert memory._cgroup_headroom_gb(tmp_path, '/parent/web.service') == 1
-    assert memory._cgroup_headroom_gb(tmp_path, '/parent/../../escape') is None
+    assert memory._cgroup_headroom_gb(cgroup_root, '/parent/web.service') == 1
+    assert memory._cgroup_headroom_gb(cgroup_root, '/parent/../../escape') is None
 
 
 def test_group_pressure_waits_for_recovery_instead_of_failing_series(reset_memory_gate, monkeypatch):
@@ -404,20 +414,20 @@ def test_impossible_single_estimate_fails_before_wait(reset_memory_gate, monkeyp
 
 
 @pytest.mark.parametrize('kernel', [True, False])
-def test_cached_file_pages_do_not_starve_idle_worker(tmp_path, kernel):
+def test_cached_file_pages_do_not_starve_idle_worker(cgroup_root, kernel):
     gib = 1024**3
-    (tmp_path / 'memory.max').write_text(str(12 * gib))
-    (tmp_path / 'memory.high').write_text(str(10 * gib))
-    (tmp_path / 'memory.current').write_text(str(9 * gib))
-    pressure = tmp_path / 'memory.pressure'
+    (cgroup_root / 'memory.max').write_text(str(12 * gib))
+    (cgroup_root / 'memory.high').write_text(str(10 * gib))
+    (cgroup_root / 'memory.current').write_text(str(9 * gib))
+    pressure = cgroup_root / 'memory.pressure'
     pressure.write_text('full avg10=0.00 avg60=0.0 total=10')
     stats = dict(anon=gib // 2, file=8*gib, inactive_file=7*gib,
                  file_dirty=gib, file_writeback=gib, file_mapped=gib, shmem=gib)
     if kernel:
         stats['kernel'] = gib // 2
     def headroom():
-        (tmp_path / 'memory.stat').write_text('\n'.join(f'{k} {v}' for k, v in stats.items()))
-        return memory._cgroup_headroom_gb(tmp_path, '/')
+        (cgroup_root / 'memory.stat').write_text('\n'.join(f'{k} {v}' for k, v in stats.items()))
+        return memory._cgroup_headroom_gb(cgroup_root, '/')
     assert headroom() == 4
     pressure.write_text('full avg10=90.0')
     assert headroom() == 1

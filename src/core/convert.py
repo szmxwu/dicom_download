@@ -41,6 +41,9 @@ import numpy as np
 import pydicom
 from pydicom.dataset import FileDataset
 
+from src.core import mr_stacks
+from src.core.series_filter import is_mosaic, VolumeEvidence
+from src.core.constants import is_overlay_output, native_primary_volumes, primary_output_name
 from src.core.preview import _LazyReorientedData
 from src.core.volume_io import seekable_nifti
 from src.utils.offload import run_cpu_bound
@@ -1189,7 +1192,7 @@ def convert_dicom_to_nifti(
             nifti_result.get('error') if isinstance(nifti_result, dict) else 'unknown'
         )
 
-        print("   ⚠️  dcm2niix not available, trying Python libraries...")
+        print("   ℹ️  Retrying conversion with Python libraries...")
         # CPU 密集（pydicom 批量解析 + numpy 堆叠 + nibabel gzip 写盘），
         # eventlet 下必须卸载到真实线程，否则整个 HTTP/SocketIO 层冻结（页面"卡死"）。
         nifti_result = run_cpu_bound(
@@ -1265,30 +1268,35 @@ def convert_to_npz(
         if sample_dcm is None or not modality:
             sample_dcm, modality = client._get_series_sample_dicom(series_dir)
 
+        if dicom_files is None:
+            # Keep an explicit source list. A forced DICOM parse of arbitrary
+            # bytes can also "succeed" on the newly written NPZ and JSON.
+            dicom_files = [str(p) for p in Path(series_dir).iterdir()
+                           if p.is_file() and not p.name.startswith('.') and client._is_dicom_file(str(p))]
+
         nifti_res = convert_with_dcm2niix(
             client, series_dir, series_name,
             dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality
         )
-        intermediate_nifti_files = []
-        if isinstance(nifti_res, dict):
-            intermediate_nifti_files.extend(nifti_res.get('output_files') or [])
-            if nifti_res.get('output_file'):
-                intermediate_nifti_files.append(nifti_res['output_file'])
         used_python_libs_memory = False
         if not (nifti_res and nifti_res.get('success')):
             # Python-libs 回退：跳过中间 NIfTI 写入，直接在内存中生成 NPZ
             nifti_res = convert_with_python_libs(
                 client, series_dir, series_name,
                 dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality,
-                save_to_disk=False
+                save_to_disk=False, write_mr_npz=True
             )
             used_python_libs_memory = True
 
         if not (nifti_res and nifti_res.get('success')):
-            return {'success': False, 'error': 'Failed to generate base volume for NPZ'}
+            return {'success': False, 'error': (nifti_res or {}).get('error') or 'Failed to generate base volume for NPZ'}
 
         output_files: List[str] = []
-        if nifti_res.get('conversion_mode') == 'individual':
+        if nifti_res.get('conversion_mode') == 'mr_stacks':
+            # The repeated-plane writer already normalized each stack while
+            # its disk-backed buffer was open. Never retain a list of volumes.
+            output_files = nifti_res['output_files']
+        elif nifti_res.get('conversion_mode') == 'individual' or nifti_res.get('output_files'):
             if used_python_libs_memory and 'output_images' in nifti_res:
                 # 内存对象路径：直接传入 nibabel image 生成 NPZ
                 for nifti_img, nii_file in nifti_res.get('output_images', []):
@@ -1299,6 +1307,8 @@ def convert_to_npz(
             else:
                 # dcm2niix 路径：从磁盘读取中间 NIfTI
                 for nii_file in nifti_res.get('output_files', []):
+                    if is_overlay_output(nii_file):
+                        continue
                     nii_path = os.path.join(series_dir, nii_file)
                     npz_file = nii_file.replace('.nii.gz', '.npz').replace('.nii', '.npz')
                     npz_path = os.path.join(series_dir, npz_file)
@@ -1321,6 +1331,8 @@ def convert_to_npz(
                     os.remove(nii_path)
             output_files.append(npz_file)
 
+        if not output_files or any(is_overlay_output(f) for f in output_files):
+            raise ValueError('Expected diagnostic NPZ output')
         qc_summary = client._assess_series_quality_converted(
             [os.path.join(series_dir, f) for f in output_files],
             modality=modality,
@@ -1400,6 +1412,46 @@ def convert_to_npz(
     except Exception as e:
         print(f"   ❌ NPZ conversion failed: {e}")
         return {'success': False, 'error': str(e)}
+
+
+def _native_attempt(cmd, series_dir, *, mr_sources=None, individual=False, research=False):
+    """Publish just the acquired images and their diffusion sidecars from one attempt."""
+    root = Path(series_dir)
+    with tempfile.TemporaryDirectory(dir=root, prefix='.native-') as folder:
+        args = list(cmd)
+        args[args.index('-o') + 1] = folder
+        result = _run_subprocess_with_timeout(args, timeout=60 if individual else 300)
+        stage = Path(folder)
+        volumes = native_primary_volumes(sorted(
+            p for p in stage.iterdir() if p.is_file() and p.name.endswith(('.nii.gz', '.nii'))))
+        if individual:
+            expected = args[args.index('-f') + 1] + '.nii.gz'
+            volumes = [p for p in volumes if p.name == expected]
+        if mr_sources and run_cpu_bound(mr_stacks.native_mismatch, mr_sources,
+                                        volumes if result.returncode == 0 else [], research=research):
+            # Nonuniform repeat counts are deterministic. Do not retry the
+            # same native conversion or treat its readable residue as success.
+            return None, []
+        if result.returncode or not volumes:
+            return result, []
+        if mr_sources and any(p.name.endswith(('.nii.gz', '.nii', '.npz')) for p in root.iterdir()):
+            raise ValueError('Ambiguous pre-existing MR outputs')
+        # Retain native diffusion sidecars along with successful images.
+        published = []
+        try:
+            stems = {p.name[:-7] if p.name.endswith('.gz') else p.stem for p in volumes}
+            sidecars = [p for p in stage.iterdir()
+                        if p.suffix in ('.bval', '.bvec') and p.stem in stems and p.is_file()]
+            for path in volumes + sidecars:
+                if (root / path.name).exists():
+                    raise ValueError('Conflicting native output')
+                os.replace(path, root / path.name)
+                published.append(root / path.name)
+        except Exception:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+        return result, [p.name for p in volumes]
 
 
 def convert_with_dcm2niix(
@@ -1496,7 +1548,7 @@ def convert_with_dcm2niix(
                 first_dcm = sample_dcm if sample_dcm is not None else pydicom.dcmread(dicom_files[0], force=True)
                 modality = getattr(first_dcm, 'Modality', '')
 
-        output_name = client._sanitize_folder_name(series_name)
+        output_name = primary_output_name(client._sanitize_folder_name(series_name))
 
         if modality in ['DR', 'MG', 'DX', 'CR', 'RF']:
             logger.info("Detected %s modality, converting each DICOM to NIfTI", modality)
@@ -1530,7 +1582,7 @@ def convert_with_dcm2niix(
                     # 添加重试机制应对 Windows 文件句柄未释放问题
                     result = None
                     for attempt in range(3):
-                        result = _run_subprocess_with_timeout(cmd, timeout=60)
+                        result, generated = _native_attempt(cmd, series_dir, individual=True)
                         if result.returncode == 0:
                             break
                         if attempt < 2:
@@ -1540,7 +1592,7 @@ def convert_with_dcm2niix(
                     if result and result.returncode == 0:
                         nifti_file = f"{file_output_name}.nii.gz"
                         nifti_path = os.path.join(series_dir, nifti_file)
-                        if os.path.exists(nifti_path):
+                        if nifti_file in generated and os.path.exists(nifti_path):
                             try:
                                 dcm = pydicom.dcmread(dcm_file, force=True)
                                 # 只有源像素证明布局可信的文件才可交付；不可信/空白结果
@@ -1649,7 +1701,11 @@ def convert_with_dcm2niix(
         # 添加重试机制应对 Windows 文件句柄未释放问题
         result = None
         for attempt in range(3):
-            result = _run_subprocess_with_timeout(cmd, timeout=300)
+            result, nifti_files = _native_attempt(
+                cmd, series_dir, mr_sources=dicom_files if modality in ('MR', 'MRI') else None,
+                research=getattr(client, 'research_volumes', False))
+            if result is None:
+                return {'success': False, 'error': 'MR source grid requires separate spatial reconstruction'}
             if result.returncode == 0:
                 break
             if attempt < 2:
@@ -1657,7 +1713,6 @@ def convert_with_dcm2niix(
                 time.sleep(0.5)
 
         if result and result.returncode == 0:
-            nifti_files = [f for f in os.listdir(series_dir) if f.endswith(('.nii.gz', '.nii'))]
             if modality=='CT':
                 # Do not select an unrelated/stale NIfTI via os.listdir()[0].
                 expected={output_name+'.nii.gz',output_name+'.nii'}
@@ -1696,6 +1751,7 @@ def convert_with_dcm2niix(
                     'modality': modality,
                     'conversion_mode': 'series',
                     'output_file': nifti_files[0],
+                    **({'output_files': nifti_files} if modality == 'MR' and len(nifti_files) > 1 else {}),
                     'orientation_check': orientation_check
                 }
             else:
@@ -1988,7 +2044,8 @@ def convert_with_python_libs(
     dicom_files: Optional[List[str]] = None,
     sample_dcm=None,
     modality: Optional[str] = None,
-    save_to_disk: bool = True
+    save_to_disk: bool = True,
+    *, write_mr_npz: bool = False
 ) -> Dict[str, Union[bool, str, int, List[str]]]:
     """
     使用 Python 库（pydicom + nibabel）将 DICOM 转换为 NIfTI。
@@ -2087,7 +2144,7 @@ def convert_with_python_libs(
                         nifti_img = _safe_as_closest_canonical(nifti_img)
                     # 否则：保持原方向，_build_2d_xray_affine 已经构建了正确的 RAS 矩阵
 
-                    output_filename = f"{client._sanitize_folder_name(series_name)}_{idx+1:04d}.nii.gz"
+                    output_filename = f"{primary_output_name(client._sanitize_folder_name(series_name))}_{idx+1:04d}.nii.gz"
 
                     if save_to_disk:
                         output_path = os.path.join(series_dir, output_filename)
@@ -2158,6 +2215,10 @@ def convert_with_python_libs(
             if error:
                 return {'success': False, 'error': error}
 
+        if len(dicom_files) == 1 and modality in ('MR', 'MRI'):
+            header = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
+            if is_mosaic(header) or getattr(client, 'research_volumes', False):
+                return {'success': False, 'error': 'No verified native MR volume for this single object'}
         if len(dicom_files) == 1:
             dcm = first_dcm
             if not hasattr(dcm, 'pixel_array'):
@@ -2190,7 +2251,7 @@ def convert_with_python_libs(
                 return {'success': False, 'error': 'CT geometry not verified; original DICOM retained',
                         'orientation_check': orientation_check}
 
-            output_filename = f"{client._sanitize_folder_name(series_name)}.nii.gz"
+            output_filename = f"{primary_output_name(client._sanitize_folder_name(series_name))}.nii.gz"
 
             if save_to_disk:
                 output_path = os.path.join(series_dir, output_filename)
@@ -2238,6 +2299,26 @@ def convert_with_python_libs(
 
         if not slice_info:
             return {'success': False, 'error': 'Could not sort slices'}
+        if modality in ('MR', 'MRI'):
+            if len(slice_info) != len(dicom_files):
+                return {'success': False, 'error': 'Incomplete MR header set'}
+            headers = [entry[2] for entry in slice_info]
+            if any(is_mosaic(ds) for ds in headers):
+                return {'success': False, 'error': 'Cannot use tiled MR images as individual slices'}
+            grid = mr_stacks.repeated_grid(headers)
+            if getattr(client, 'research_volumes', False):
+                # Never promote a residual slice or a flattened 4-D series
+                # through the Python fallback after the native attempt failed.
+                evidence = VolumeEvidence()
+                for ds in headers:
+                    evidence.add(ds)
+                if evidence.exclusion() or grid or evidence.depth != len(headers):
+                    return {'success': False, 'error': 'No verified complete MR volume'}
+            if grid:
+                if not save_to_disk and not write_mr_npz:
+                    return {'success': False, 'error': 'Repeated MR requires multiple output files'}
+                return mr_stacks.write_stacks(client, series_dir, series_name, dicom_files,
+                                              headers, grid, npz=write_mr_npz)
         if modality == 'CT':
             error = _ct_source_set_error([entry[2] for entry in slice_info], len(dicom_files))
             if error:
@@ -2348,7 +2429,10 @@ def convert_with_python_libs(
         first_dcm=valid_info[0][2]
         if len(positions)>1:
             actual_step=positions[1]-positions[0]
-            slice_cosines=actual_step/np.linalg.norm(actual_step)
+            length = np.linalg.norm(actual_step)
+            if not np.isfinite(length) or length < 1e-6:
+                return {'success': False, 'error': 'Invalid or coincident slice positions'}
+            slice_cosines = actual_step / length
         affine = build_affine_from_dicom(first_dcm, slice_spacing=slice_spacing, slice_cosines=slice_cosines)
 
         nifti_img = nib.Nifti1Image(volume.astype(np.float32, copy=False), affine)
@@ -2374,7 +2458,7 @@ def convert_with_python_libs(
         if modality == 'CT' and getattr(client, 'research_ct_capture', None):
             # The verified affine comes from DICOM patient positions and spacing in millimetres.
             nifti_img.header.set_xyzt_units(xyz='mm')
-        output_filename = f"{client._sanitize_folder_name(series_name)}.nii.gz"
+        output_filename = f"{primary_output_name(client._sanitize_folder_name(series_name))}.nii.gz"
 
         if save_to_disk:
             output_path = os.path.join(series_dir, output_filename)

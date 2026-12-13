@@ -104,24 +104,82 @@ class Fetch:
  def manifest(self,gid):
   c,e,_=self.settings(gid)
   if not re.fullmatch(ID,e):raise ValueError('invalid_export')
-  with self.request(gid,'/v1/exports/'+e+'/manifest') as r:
-   data=r.read(2*1024**2+1)
-  if len(data)>2*1024**2:raise ValueError('manifest_limit')
-  m=json.loads(data)
-  if m['export_id']!=e:raise ValueError('manifest_identity')
   dynamic=Path(c['state'])/'cohort-grants.json'
   row=None
   if dynamic.exists():
    from .cohort_fetch import read_client_snapshot,GRANT_STATE_LIMIT
    row=read_client_snapshot(dynamic,GRANT_STATE_LIMIT).get(gid)
-   if row and (m['project_id']!=row['project_id'] or e!=row['export_id']):raise ValueError('manifest_identity')
-  if m.get('authorization',{}).get('validation')=='FORMAT_RECOVERY_QC_ONLY':
+  if row and row['project_id'] in ('research_agent','breast_cancer'):
+   m=self.research_manifest(gid,e,row,Path(c['state'])/'cohort-manifests',c)
+  else:
+   m=self.live_manifest(gid,e)
+  if row and (m['project_id']!=row['project_id'] or e!=row['export_id']):raise ValueError('manifest_identity')
+  if m.get('authorization',{}).get('validation') in ('FORMAT_RECOVERY_QC_ONLY','FORMAT_PARTIAL_QC_ONLY'):
    self.archive_qc_manifest(c,row,m)
+  return m
+ def live_manifest(self,gid,e):
+  with self.request(gid,'/v1/exports/'+e+'/manifest') as r:
+   data=r.read(2*1024**2+1)
+  if len(data)>2*1024**2:raise ValueError('manifest_limit')
+  m=json.loads(data)
+  if m['export_id']!=e:raise ValueError('manifest_identity')
+  return m
+ def saved_qc_view(self,c,e,checksum):
+  # Historical QC-only deliveries already carry the full immutable manifest.
+  # Read only the fixed receipt path. Never accept filenames from the caller.
+  from .cohorts import read_json
+  root=Path(c['downloads']);directory=root/e
+  if root.is_symlink() or directory.is_symlink():raise ValueError('cache_path')
+  try:full=read_json(directory/'manifest.qc.json',2*1024**2)
+  except FileNotFoundError:return None
+  if hashlib.sha256((json.dumps(full,sort_keys=True)+'\n').encode()).hexdigest()!=checksum:
+   raise ValueError('manifest_identity')
+  if full.get('authorization',{}).get('validation') not in ('FORMAT_RECOVERY_QC_ONLY','FORMAT_PARTIAL_QC_ONLY'):
+   raise ValueError('manifest_identity')
+  return {**full,'artifacts':[{k:v for k,v in a.items() if k!='file'} for a in full['artifacts']]}
+ def research_manifest(self,gid,e,row,cache,c):
+  # The gateway retires the source grant once 217 confirms delivery. Retain
+  # the verified public view before that point, keyed by the signed digest.
+  from .cohorts import atomic,read_json
+  checksum=row.get('manifest_sha256')
+  if (not isinstance(checksum,str) or not re.fullmatch('[0-9a-f]{64}',checksum)
+      or row.get('project_id') not in ('research_agent','breast_cancer') or row.get('export_id')!=e):
+   raise ValueError('manifest_identity')
+  cache.mkdir(mode=0o700,exist_ok=True)
+  st=cache.lstat()
+  if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077:
+   raise ValueError('cache_path')
+  path=cache/(checksum+'.json')
+  try:
+   m=read_json(path,2*1024**2);cached=True
+  except FileNotFoundError:
+   cached=False
+   m=self.saved_qc_view(c,e,checksum) if row['project_id']=='breast_cancer' else None
+   if m is None:m=self.live_manifest(gid,e)
+  try:
+   if (m['project_id']!=row['project_id'] or m['export_id']!=e
+       or m['authorization']['cohort_id']!=row['cohort_id'] or not isinstance(m['artifacts'],list)
+       or not m['artifacts'] or any('file' in a for a in m['artifacts'])):
+    raise ValueError('manifest_identity')
+   if row['project_id']=='breast_cancer':
+    scope=c['cohorts'][row['cohort_id']];auth=m['authorization']
+    if (auth['project_id']!=scope['project_id'] or scope['project_id']!=row['project_id']
+        or auth['source_id']!=scope.get('source_id','dicom193')
+        or auth['cohort_spec_sha256']!=scope['spec_sha256']):
+     raise ValueError('manifest_identity')
+   full={**m,'artifacts':[{**a,'file':a['artifact_id']+a['format']} for a in m['artifacts']]}
+   raw=(json.dumps(full,sort_keys=True)+'\n').encode()
+  except (KeyError,TypeError):
+   raise ValueError('manifest_identity') from None
+  if hashlib.sha256(raw).hexdigest()!=checksum:raise ValueError('manifest_identity')
+  if not cached:atomic(path,m)
   return m
  def archive_qc_manifest(self,c,row,m):
   artifacts=m['artifacts'];authorization=m['authorization']
+  review_scope={'FORMAT_RECOVERY_QC_ONLY':'format_recovery','FORMAT_PARTIAL_QC_ONLY':'partial_publication'}
+  marker=review_scope.get(authorization.get('validation'))
   if (not row or m['project_id']!='breast_cancer' or
-      authorization.get('format_recovery',{}).get('requires_project_review') is not True or
+      marker is None or authorization.get(marker,{}).get('requires_project_review') is not True or
       not isinstance(m.get('excluded_files'),list) or not artifacts or
       any(not re.fullmatch(ID,a['artifact_id']) or a['format'] not in {'.nii','.nii.gz','.png','.xlsx'}
           or a.get('publication_role')!='QC_ONLY' for a in artifacts)):

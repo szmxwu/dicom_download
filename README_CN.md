@@ -4,6 +4,8 @@
 
 ## 文档
 
+217 新清单可在两个或三个来源取图时，优先使用 [research-pool 自动分配](docs/H217_POOLED_DISPATCH_20261213.md)。原固定来源和历史补件沿用既有回执。
+
 开发/agent 文档位于 `docs/`（结构说明见 `docs/DOCUMENTATION_SYSTEM.md`）：架构决策（`DECISIONS.md`）、已知问题（`KNOWN_ISSUES.md`）、已否定路线（`DEAD_ENDS.md`）、文件地图（`FILE_MAP.md`）、部署指南（`DEPLOY_INSTRUCTIONS.md`）。代理协作原则见 `AGENTS.md`。
 
 ## 功能特点

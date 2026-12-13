@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Fixed H193 project operations; isolated web releases and signed privileged components."""
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import io
@@ -13,12 +14,14 @@ import resource
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 CONFIG = Path('/etc/dicom193-project-ops/config.json')
@@ -28,6 +31,7 @@ MAX_FILES = 2048
 MAX_CHUNK = 512 * 1024
 MAX_REQUEST = 800 * 1024
 HEX = re.compile(r'^[a-f0-9]{64}$')
+TASK_ID = re.compile(r'(?:[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})')
 ROOT_FILES = {'README.md', 'README_CN.md', 'AGENTS.md', 'requirements.txt',
               'keywords.json', 'mr_clean_config.json', 'dcm2niix', 'dcm2niix.exe'}
 COMPONENTS = {'web', 'research'}
@@ -289,26 +293,97 @@ class Controller:
 
     def maintenance(self, seconds):
         require(type(seconds) is int and 0 <= seconds <= 900, 'BAD_MAINTENANCE_DURATION')
-        path=Path(self.config['cohort_db']).parent/'project-web-maintenance.json'
         until=int(self.now())+seconds if seconds else 0
-        atomic_json(path, {'schema':1,'expires_at':until})
+        ledgers = self.web_ledgers()
+        for db in ledgers:
+            require(db.is_file(), 'WEB_LEDGER_MISSING')
+        for db in ledgers:
+            atomic_json(db.parent/'project-web-maintenance.json', {'schema':1,'expires_at':until})
         return {'state':'ADMISSIONS_PAUSED' if seconds else 'ADMISSIONS_RESUMED',
-                'source':'dicom193','expires_at':until,'existing_tasks_continue':True}
+                'source':'dicom193','expires_at':until,'existing_tasks_continue':True,
+                'ledgers':len(ledgers)}
+
+    def web_ledgers(self):
+        # Specs and pause markers are beside the configured path, even if the DB is a symlink.
+        paths = [Path(self.config['cohort_db'])]
+        if 'web_direct_cohort_db' in self.config:
+            paths.append(Path(self.config['web_direct_cohort_db']))
+            require(paths[0].resolve() != paths[1].resolve(), 'DUPLICATE_WEB_LEDGER')
+        return paths
+
+    def task_absent(self, task, deadline):
+        require(isinstance(task, str) and TASK_ID.fullmatch(task), 'WEB_TASK_ID_INVALID')
+        timeout = min(2, deadline - time.monotonic())
+        require(timeout > 0, 'WEB_TASK_STATUS_UNKNOWN')
+        url = 'http://127.0.0.1:5005/api/task/' + task + '/status'
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        try:
+            try:
+                with opener.open(url, timeout=timeout) as response:
+                    # A 200 may be a completed, unimported ZIP. Do not read or export its metadata.
+                    require(response.status == 200, 'WEB_TASK_STATUS_UNKNOWN')
+                    return False
+            except urllib.error.HTTPError as error:
+                with error:
+                    require(error.code == 404 and json.loads(error.read(256)) == {'error':'Task not found'},
+                            'WEB_TASK_STATUS_UNKNOWN')
+                    return True
+        except (ValueError, OSError):
+            raise Denied('WEB_TASK_STATUS_UNKNOWN') from None
+
+    def web_import_summary(self, started=None):
+        counts = dict(ledgers=0, pending=0, other_source=0, confirmed_absent=0,
+                      expired_before_start=0, terminal_no_payload=0)
+        deadline = time.monotonic() + 10
+        for path in self.web_ledgers():
+            counts['ledgers'] += 1
+            specs = {}
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+                db.execute('PRAGMA query_only=ON')
+                # Legacy single-ledger configurations retain the conservative count.
+                cancelled = set()
+                if started:
+                    cancelled = {c for c, in db.execute("SELECT id FROM cohorts WHERE cancelled=1")}
+                rows = db.execute("SELECT cohort,state,body FROM cases "
+                                  "WHERE state IN ('SUBMITTING','ACQUIRING','HOLD')").fetchall()
+            for cid, state, raw in rows:
+                require(re.fullmatch('[a-f0-9]{32}', cid), 'BAD_COHORT_ID')
+                row = json.loads(raw)
+                require(row['state'] == state, 'WEB_LEDGER_INCONSISTENT')
+                if state == 'HOLD' and row.get('resume_state') not in {'SUBMITTING','ACQUIRING'}:
+                    continue
+                if cid not in specs:
+                    specs[cid] = json.loads((path.parent/'specs'/(cid+'.json')).read_bytes())
+                spec = specs[cid]
+                source = row.get('acquisition_source_id', spec.get('source_id', 'dicom193'))
+                require(source in {'dicom193','dicom136','dicoma800'}, 'UNKNOWN_ACQUISITION_SOURCE')
+                if source != 'dicom193':
+                    counts['other_source'] += 1
+                    continue
+                if row.get('source_terminal_failed_no_payload') is True:
+                    counts['terminal_no_payload'] += 1
+                    continue
+                task = row.get('source_task_id')
+                expiry = spec.get('expires_at')
+                expired = type(expiry) is int and 0 < expiry <= self.now()
+                if started and task and (expired or cid in cancelled) and self.task_absent(task, deadline):
+                    counts['confirmed_absent'] += 1
+                    continue
+                # A lost POST response can have no id. Only an expired, held submission
+                # predating this in-memory Web task registry cannot lose a live result.
+                if (started and not task and state == 'HOLD' and row.get('resume_state') == 'SUBMITTING'
+                        and expired and expiry < started - 5):
+                    counts['expired_before_start'] += 1
+                    continue
+                counts['pending'] += 1
+        return counts
 
     def pending_web_imports(self):
-        import sqlite3
-        root=Path(self.config['cohort_db']).parent
-        with sqlite3.connect('file:'+self.config['cohort_db']+'?mode=ro',uri=True,timeout=3) as db:
-            rows=db.execute("SELECT cohort,body FROM cases WHERE state IN ('SUBMITTING','ACQUIRING','HOLD')").fetchall()
-        total=0
-        for cid,raw in rows:
-            spec=json.loads((root/'specs'/(cid+'.json')).read_text())
-            if spec.get('source_id','dicom193')!='dicom193':continue
-            row=json.loads(raw)
-            if row.get('quarantined_by_operator') or row.get('source_terminal_failed_no_payload') is True:continue
-            if row['state'] in {'SUBMITTING','ACQUIRING'} or row.get('source_task_id') and row.get('resume_state') in {'SUBMITTING','ACQUIRING'}:
-                total+=1
-        return total
+        pid, started = self.managed_web() if self.config.get('web_account') else (None, None)
+        summary = self.web_import_summary(started)
+        if pid:
+            require(self.managed_web()[0] == pid, 'PROCESS_IDENTITY_UNCERTAIN')
+        return summary['pending']
 
     def repair_download(self, cid):
         import sqlite3
@@ -356,8 +431,8 @@ class Controller:
     def update_guard(self, changes):
         guard = self.guard()
         for name, value in changes.items():
-            if name.startswith(('docs/', 'test/')) or not (name.endswith(('.py','.so'))
-                    or name.startswith('templates/') or name=='dcm2niix'):
+            if name not in guard and (name.startswith(('docs/', 'test/')) or not (
+                    name.endswith(('.py','.so')) or name.startswith(('templates/', 'static/')) or name=='dcm2niix')):
                 continue
             if value is None:
                 guard.pop(name, None)
@@ -365,13 +440,16 @@ class Controller:
                 guard[name] = value
         atomic_json(self.state / 'web-guard.json', guard)
 
-    def restart_web(self):
-        if self.isolated_web():self.assert_web_boundary()
+    def check_web_guard(self):
         guard = self.guard()
         require(guard, 'TRUSTED_BASELINE_MISSING')
-        require(all(read_target(Path(self.config['web_root']), name) is not None
-                    and digest(read_target(Path(self.config['web_root']), name)) == value
-                    for name, value in guard.items()), 'UNREVIEWED_RUNTIME_CHANGE')
+        for name, expected in guard.items():
+            data = read_target(Path(self.config['web_root']), name)
+            require(data is not None and digest(data) == expected, 'UNREVIEWED_RUNTIME_CHANGE')
+
+    def restart_web(self):
+        if self.isolated_web():self.assert_web_boundary()
+        self.check_web_guard()
         # A dead, absent process can be restarted; an unresponsive live instance is not killed blindly.
         try:
             self.check_idle('web')
@@ -446,27 +524,60 @@ class Controller:
             value = json.loads(response.read(256 * 1024))
         require(all(type(value.get(k)) is int and 0<=value[k]<=10000
                     for k in ['running','pending','max_concurrent']),'QUEUE_UNKNOWN')
+        if self.config.get('web_account'):
+            for key, tasks in (('running','active_tasks'), ('pending','pending_tasks')):
+                require(isinstance(value.get(tasks), list), 'QUEUE_UNKNOWN')
+                value[key] = max(value[key], len(value[tasks]))
         return {k:value[k] for k in ['running','pending','max_concurrent']}
 
     def check_idle(self, component):
         q = self.queue()
         require(type(q.get('running')) is int and type(q.get('pending')) is int, 'QUEUE_UNKNOWN')
         require(q['running'] == q['pending'] == 0, 'SERVICE_BUSY')
-        if component == 'web' and self.config.get('cohort_db'):
-            require(self.pending_web_imports()==0, 'SOURCE_RESULTS_NOT_IMPORTED')
+        if component in {'web', 'research'} and self.config.get('cohort_db'):
+            try:
+                require(self.pending_web_imports()==0, 'SOURCE_RESULTS_NOT_IMPORTED')
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                raise Denied('WEB_LEDGER_UNKNOWN') from None
+            if self.config.get('web_account'):
+                # Recheck the queue immediately before stopping, after probing archived tasks.
+                q = self.queue()
+                require(q['running'] == q['pending'] == 0, 'SERVICE_BUSY')
         if component == 'research':
-            states = self.research_counts().items()
-            require(all(state in {'PENDING','HOLD','PUBLISHED', 'ACKED', 'DELIVERED', 'COMPLETE', 'COMPLETED', 'CANCELLED', 'FAILED'}
-                        or count == 0 for state, count in states), 'RESEARCH_SERVICE_BUSY')
+            try:
+                self.check_research_idle()
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                raise Denied('RESEARCH_LEDGER_UNKNOWN') from None
         return q
 
+    def check_research_idle(self):
+        """Check the worker being restarted, without mutating cancelled cohorts.
+
+        The import guard above separately verifies upstream results on this
+        Web server. A cancelled, unleased cohort cannot resume a submitted
+        retrieval. A routed case is executed by the other worker.
+        """
+        inactive = {'PENDING','HOLD','PUBLISHED','ACKED','DELIVERED','COMPLETE',
+                    'COMPLETED','CANCELLED','FAILED','ROUTED_DIRECT'}
+        path = Path(self.config['cohort_db'])
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            require(not db.execute("SELECT 1 FROM cohorts WHERE lease IS NULL OR lease > ? LIMIT 1",
+                                   (self.now(),)).fetchone(), 'RESEARCH_SERVICE_BUSY')
+            rows = db.execute("SELECT DISTINCT a.state,c.cancelled FROM cases a "
+                              "LEFT JOIN cohorts c ON c.id=a.cohort")
+            for state, cancelled in rows:
+                require(cancelled in (0, 1), 'RESEARCH_LEDGER_UNKNOWN')
+                require(state in inactive or (state == 'ACQUIRING' and cancelled == 1),
+                        'RESEARCH_SERVICE_BUSY')
+
     def research_counts(self):
-        import sqlite3
         connection=sqlite3.connect('file:'+self.config['cohort_db']+'?mode=ro',uri=True,timeout=3)
         try:rows=connection.execute('SELECT state,COUNT(*) FROM cases GROUP BY state').fetchall()
         finally:connection.close()
         allowed={'PENDING','HOLD','SUBMITTING','ACQUIRING','RECEIVING','VERIFYING','PUBLISHING',
-                 'PUBLISHED','ACKED','DELIVERED','COMPLETE','COMPLETED','CANCELLED','FAILED','REVOKED'}
+                 'PUBLISHED','ACKED','DELIVERED','COMPLETE','COMPLETED','CANCELLED','FAILED','REVOKED','ROUTED_DIRECT'}
         out={}
         for state,count in rows:
             key=state if state in allowed else 'OTHER';out[key]=out.get(key,0)+int(count)
@@ -526,6 +637,8 @@ class Controller:
                         'sha256': digest(previous) if previous is not None else None, **attributes})
         require(self.used_bytes()+len(canonical(old))<=512*1024**2,'STORAGE_BUDGET')
         restart = descriptor['requires_restart']
+        if restart and component == 'web' and self.config.get('web_account'):
+            self.check_web_guard()
         atomic_json(root / 'backup.json', old)
         atomic_json(record_path, {**record, 'state': 'DEPLOYING', 'component': component,
                                   'descriptor': descriptor, 'approved_until': payload['expires_at']})
@@ -591,6 +704,8 @@ class Controller:
         old = json.loads((root / 'backup.json').read_text())
         restart = record['descriptor']['requires_restart']
         if restart:
+            if component == 'web' and self.config.get('web_account'):
+                self.check_web_guard()
             self.check_idle(component);self.stop(component)
         for row in old:
             target, name = self.target(component, row['path'])
@@ -635,20 +750,54 @@ class Controller:
         atomic_json(record_path, {**record,'state':'ROLLED_BACK','recovered_at':int(self.now())})
         return {'state':'RECOVERED_ORIGINAL_VERSION','release':sha,'new_approval_required':False}
 
-    def web_pids(self):
+    def matching_web_pids(self):
         pids = []
+        expected = [os.fsencode(arg) for arg in self.config['web_argv']]
         for p in Path('/proc').iterdir():
             if not p.name.isdigit():
                 continue
             try:
-                args = (p / 'cmdline').read_bytes().split(b'\0')
-                if [x.decode() for x in args if x] == self.config['web_argv'] \
-                        and (p / 'cwd').resolve() == Path(self.config['web_root']) \
-                        and p.stat().st_uid == self.config['web_owner'][0]:
+                args = (p / 'cmdline').read_bytes().removesuffix(b'\0').split(b'\0')
+                if args == expected and (p / 'cwd').resolve() == Path(self.config['web_root']):
                     pids.append(int(p.name))
             except (OSError, ProcessLookupError):
                 continue
         return pids
+
+    def managed_web(self, allow_down=False):
+        """Verify the unit and the exact process. Never interpret identity drift as downtime."""
+        account = pwd.getpwnam(self.config['web_account'])
+        owner = [account.pw_uid, account.pw_gid]
+        require(account.pw_uid != 0 and self.config['web_owner'] == owner, 'WEB_ACCOUNT_CHANGED')
+        unit = Path('/etc/systemd/system/dicom193-managed.service')
+        require(digest(unit.read_bytes()) == self.config['web_unit_sha256'], 'WEB_UNIT_CHANGED')
+        props = ['User','Group','WorkingDirectory','FragmentPath','NeedDaemonReload',
+                 'MainPID','ActiveState','ExecMainStartTimestampMonotonic']
+        result = subprocess.run(['/usr/bin/systemctl','show',unit.name,'-p',','.join(props)],
+                                check=True, capture_output=True, text=True, timeout=5)
+        values = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+        require(values['User'] == values['Group'] == account.pw_name
+                and values['WorkingDirectory'] == self.config['web_root']
+                and values['FragmentPath'] == str(unit) and values['NeedDaemonReload'] == 'no',
+                'WEB_UNIT_CHANGED')
+        pid = int(values['MainPID'])
+        pids = self.matching_web_pids()
+        if allow_down and pid == 0 and not pids and values['ActiveState'] in {'inactive','failed'}:
+            return 0, None
+        require(pid > 1 and pids == [pid] and values['ActiveState'] == 'active', 'PROCESS_IDENTITY_UNCERTAIN')
+        proc = Path('/proc', str(pid)).stat()
+        require([proc.st_uid, proc.st_gid] == owner, 'PROCESS_IDENTITY_UNCERTAIN')
+        started = int(values['ExecMainStartTimestampMonotonic']) / 1_000_000
+        uptime = time.monotonic()
+        require(0 < started <= uptime, 'WEB_START_UNKNOWN')
+        return pid, self.now() - (uptime - started)
+
+    def web_pids(self):
+        if self.config.get('web_account'):
+            pid, _ = self.managed_web(allow_down=True)
+            return [pid] if pid else []
+        return [pid for pid in self.matching_web_pids()
+                if Path('/proc', str(pid)).stat().st_uid == self.config['web_owner'][0]]
 
     def stop(self, component):
         if component == 'research':
@@ -672,11 +821,15 @@ class Controller:
             return
         # Fixed trusted launcher, never a caller-supplied command, interpreter, env or unit.
         if self.isolated_web():self.assert_web_boundary()
+        if self.config.get('web_account'):
+            self.managed_web(allow_down=True)
         subprocess.run(['/usr/bin/systemctl', 'start', 'dicom193-managed.service'],
                        check=True, capture_output=True, timeout=45)
         for _ in range(120):
             try:
                 self.queue()
+                if self.config.get('web_account'):
+                    self.managed_web()
                 subprocess.run(['/usr/bin/systemctl','enable','dicom193-managed.service'],
                                check=True,capture_output=True,timeout=15)
                 return
@@ -708,14 +861,29 @@ class Controller:
             except Exception:q={'available':False}
             try:research=self.research_counts()
             except Exception:research={'available':False}
-            try:imports=self.pending_web_imports()
-            except Exception:imports=None
+            identity, started = 'unconfigured', None
+            if self.config.get('web_account'):
+                try:
+                    pid, started = self.managed_web(allow_down=True)
+                    identity = 'verified' if pid else 'stopped'
+                except Exception:
+                    identity = 'unknown'
+            try:
+                self.check_web_guard()
+                guard_ok = True
+            except Exception:
+                guard_ok = False
+            try:
+                summary = self.web_import_summary(started)
+            except Exception:
+                summary = None
             releases=[]
             for p in sorted((self.state/'releases').glob('*/record.json')):
                 record=json.loads(p.read_text());releases.append({k:record[k] for k in ['release','state','component','last_error'] if k in record})
             return {'project':'dicom_download','server_id':self.config['server_id'],'queue':q,
                     'release_policy':'ISOLATED_WEB_TRUSTED_RESEARCH' if self.isolated_web() else 'TRUSTED_211_SIGNATURE','releases':releases,'credentials_exported':False,
-                    'web_pending_imports':imports,
+                    'web_pending_imports':summary['pending'] if summary else None,
+                    'web_import_summary':summary,'web_identity':identity,'web_guard_ok':guard_ok,
                     'research_case_counts':research,
                     'jobs':[json.loads(p.read_text()) for p in (self.state/'jobs').glob('*.status.json')]}
         sha=request['release'];root,blob,record_path=self.paths(sha)

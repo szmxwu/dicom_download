@@ -16,80 +16,48 @@ from typing import Dict, List, Any, Optional, Tuple
 # Create logger for organize module - use DICOMApp to match Flask app logging
 logger = logging.getLogger('DICOMApp')
 
-# 从常量模块导入获取当前关键词的函数
-from src.core.constants import get_derived_keywords, match_derived_keyword, is_non_image_modality
+from src.core.constants import is_derived_series
+from src.core.series_filter import is_packed_volume, screen_upload
+from src.utils.offload import run_cpu_bound
+
+
+class IncompleteSeries(RuntimeError):
+    """A previously verified PACS input vanished before conversion."""
+
+
+def _verified_input(client, folder, files):
+    """PACS inputs passed per-instance filters before conversion. Uploads still need screening."""
+    expected = getattr(client, '_retrieved_folders', {}).get(folder)
+    if expected is None:
+        return False
+    if len(files) != expected:
+        raise IncompleteSeries('PACS retrieval incomplete before conversion')
+    return True
 
 
 def _is_derived_series(series_desc: str, image_type=None, modality=None) -> bool:
-    """检查是否为衍生序列（MPR/MIP/3D重建等）。
+    """Compatibility entry point. PACS and uploads share the same role and whitelist checks."""
+    return is_derived_series(series_desc, image_type, modality=modality)[0]
 
-    基于实际 DICOM 文件中的 SeriesDescription 和 ImageType 进行判断，
-    用于弥补 PACS 查询阶段 SeriesDescription 不完整导致的漏判。
 
-    优先级：
-      1. ImageType[0] == 'ORIGINAL' → 明确不是衍生，直接返回 False
-      2. ImageType[0] == 'DERIVED'  → 明确是衍生，直接返回 True
-         （但 2D X 光模态除外：DR/MG 等的诊断用 for-presentation 图像常规
-         即为 DERIVED，见 constants.XRAY_DERIVED_TOLERANT_MODALITIES，
-         此时退回关键词匹配）
-      3. ImageType 缺失/不明         → 退回到 SeriesDescription 关键词匹配
-    """
-    from src.core.constants import XRAY_DERIVED_TOLERANT_MODALITIES
-    xray_tolerant = bool(modality) and str(modality).upper().strip() in XRAY_DERIVED_TOLERANT_MODALITIES
-    if image_type:
-        # pydicom MultiValue（ConstrainedList）不是 list/tuple 子类，先统一转成
-        # 普通 list——否则走下方 str 分支，白名单只查 SeriesDescription，
-        # ImageType 其余值（SUBTRACT/SPINE 等）永远漏判
-        # （2026-09-18 乳腺 DCE 减影序列误杀事故）
-        if not isinstance(image_type, (list, tuple)) and not isinstance(image_type, str):
-            try:
-                image_type = [str(v) for v in image_type]
-            except TypeError:
-                pass
-        # DICOM ImageType 第一个值才代表像素来源：DERIVED（衍生）或 ORIGINAL（原始采集）。
-        # 第二个值 PRIMARY/SECONDARY 表示采集上下文，与是否为衍生序列无关，
-        # 不能用于过滤（许多正常 MR/CT 序列第二值即为 SECONDARY）。
-        if isinstance(image_type, (list, tuple)):
-            first_val = str(image_type[0]).upper().strip() if image_type else ''
-            if first_val == 'ORIGINAL':
-                # 明确为原始采集，SeriesDescription 中的关键词（如 3D）不能覆盖此判断
-                return False
-            if first_val == 'DERIVED':
-                # DERIVED 白名单：ADC/Dixon/拼合图像等临床有意义的后处理序列应予保留。
-                # 检查 ImageType 其余值（厂商语义标记，如 SPINE 拼合）与 SeriesDescription
-                from src.core.constants import DERIVED_IMAGE_TYPE_WHITELIST
-                for extra_val in image_type[1:]:
-                    val_upper = str(extra_val).upper()
-                    for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                        if kw in val_upper:
-                            return False
-                if series_desc:
-                    desc_upper = series_desc.upper()
-                    for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                        if kw in desc_upper:
-                            return False
-                if not xray_tolerant:
-                    return True
-        else:
-            itype_upper = str(image_type).upper()
-            if 'DERIVED' in itype_upper:
-                from src.core.constants import DERIVED_IMAGE_TYPE_WHITELIST
-                if series_desc:
-                    desc_upper = series_desc.upper()
-                    for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                        if kw in desc_upper:
-                            return False
-                if not xray_tolerant:
-                    return True
-            if 'ORIGINAL' in itype_upper and 'DERIVED' not in itype_upper:
-                return False
+def _exclude_upload(client, files):
+    reason = run_cpu_bound(screen_upload, files,
+                           research=getattr(client, 'research_volumes', False),
+                           exclude_derived=getattr(client, 'upload_exclude_derived', True),
+                           keywords=getattr(client, 'upload_derived_keywords', None))
+    if reason:
+        logger.info('Excluded uploaded series (%s)', reason)
+    return bool(reason)
 
-    # ImageType 缺失或无法明确判断时，退回到 SeriesDescription 关键词匹配
-    # （含例外规则：如 iDose 迭代重建序列不判为衍生）
-    if series_desc:
-        if match_derived_keyword(series_desc):
-            return True
-    return False
+
+def _below_minimum(files, minimum, cached_modality=''):
+    """Check storage count only for volumes that actually use a file per slice."""
+    if len(files) >= minimum:
+        return False
+    import pydicom
+    header = pydicom.dcmread(files[0], force=True, stop_before_pixels=True)
+    modality = (cached_modality or str(getattr(header, 'Modality', ''))).upper()
+    return modality in {'', 'CT', 'MR', 'MRI', 'PT', 'NM', 'US'} and not is_packed_volume(header)
 
 
 def compute_file_checksum(filepath: str, algorithm: str = 'md5') -> Optional[str]:
@@ -210,46 +178,16 @@ def organize_dicom_files(
                             normalized_path = filepath
                 dicom_files.append(normalized_path)
 
+        verified = _verified_input(client, series_path, dicom_files)
         if dicom_files:
-            # 整理阶段二次过滤衍生序列（从实际 DICOM 文件验证，PACS 返回的 SeriesDescription 可能不完整）
-            try:
-                import pydicom
-                _hdr = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
-                _desc = str(getattr(_hdr, 'SeriesDescription', '') or '')
-                _itype = getattr(_hdr, 'ImageType', None)
-                _mod = str(getattr(_hdr, 'Modality', '') or '')
-                # 非图像模态（PR/KO/SR 等）无条件过滤：无像素数据、无法转换，
-                # 落盘只会成为几 KB 的垃圾 dcm（接收端已过滤，此处为兜底）
-                if is_non_image_modality(_mod):
-                    logger.info(f"   🚫 Filtered non-image series (organize stage, modality={_mod}): '{_desc}' ({series_folder})")
-                    continue
-                if _is_derived_series(_desc, _itype, modality=_mod):
-                    logger.info(f"   🚫 Filtered derived series (organize stage): '{_desc}' ({series_folder})")
-                    continue
-            except Exception:
-                pass
+            if not verified and _exclude_upload(client, dicom_files):
+                continue
 
             # 整理阶段验证：检查实际文件数是否满足最小要求
             # 注意：只对3D模态（CT/MR等）应用此验证，2D模态（DX/DR等）跳过
-            if min_series_files and min_series_files > 0:
-                volume_modalities = {'CT', 'MR', 'MRI', 'PT', 'NM', 'US'}
-                # 获取模态用于判断
-                check_modality = ''
-                try:
-                    import pydicom
-                    temp_dcm = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
-                    check_modality = str(getattr(temp_dcm, 'Modality', '')).upper()
-                except Exception:
-                    check_modality = ''
-
-                if check_modality in volume_modalities or not check_modality:
-                    actual_count = len(dicom_files)
-                    logger.info(f"   📊 Series {series_folder}: {actual_count} DICOM files, modality={check_modality}")
-                    if actual_count < min_series_files:
-                        logger.warning(f"   🚫 Series {series_folder} filtered during organize: "
-                              f"{actual_count} files < {min_series_files} min "
-                              f"(PACS reported count may be unreliable)")
-                        continue
+            if not verified and min_series_files and run_cpu_bound(_below_minimum, dicom_files, min_series_files):
+                logger.info('Excluded uploaded series below file minimum')
+                continue
 
             processed_files += len(dicom_files)
             sample_dcm = None
@@ -419,42 +357,22 @@ def process_single_series(
                     print(f"   ⚠️ No DICOM files found in {series_folder}, retrying in 0.5s... (attempt {attempt + 1}/3)")
                     time.sleep(0.5)
 
+        verified = _verified_input(client, series_path, dicom_files)
         if not dicom_files:
             _cleanup_lock()
             return None
 
-        # 整理阶段二次过滤衍生序列（从实际 DICOM 文件验证，PACS 返回的 SeriesDescription 可能不完整）
-        try:
-            import pydicom as _pd
-            _hdr = _pd.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
-            _desc = str(getattr(_hdr, 'SeriesDescription', '') or '')
-            _itype = getattr(_hdr, 'ImageType', None)
-            _mod = str(getattr(_hdr, 'Modality', '') or '')
-            if _is_derived_series(_desc, _itype, modality=_mod):
-                logger.info(f"   🚫 Filtered derived series (organize stage): '{_desc}' ({series_folder})")
-                _cleanup_lock()
-                return None
-        except Exception:
-            pass
+        if not verified and _exclude_upload(client, dicom_files):
+            return None
 
         # 整理阶段验证：检查实际文件数是否满足最小要求
         # 注意：只对3D模态（CT/MR等）应用此验证，2D模态（DX/DR等）跳过
-        if min_series_files and min_series_files > 0:
-            volume_modalities = {'CT', 'MR', 'MRI', 'PT', 'NM', 'US'}
-
-            # 从缓存或文件中获取模态
-            check_modality = ''
-            if cached_metadata and use_cached_metadata:
-                check_modality = cached_metadata.get('modality', '').upper()
-
-            if check_modality in volume_modalities or not check_modality:
-                actual_count = len(dicom_files)
-                if actual_count < min_series_files:
-                    print(f"   🚫 Series {series_folder} filtered during organize: "
-                          f"{actual_count} files < {min_series_files} min "
-                          f"(PACS reported count may be unreliable)")
-                    _cleanup_lock()
-                    return None
+        if not verified and min_series_files:
+            cached_modality = cached_metadata.get('modality', '') if cached_metadata and use_cached_metadata else ''
+            if run_cpu_bound(_below_minimum, dicom_files, min_series_files, cached_modality):
+                logger.info('Excluded uploaded series below file minimum')
+                _cleanup_lock()
+                return None
 
         # P3: 如果有缓存的模态信息，直接使用，避免重新读取DICOM
         # 注意：pydicom 必须无条件导入——下方 isinstance(sample_dcm, pydicom.Dataset)

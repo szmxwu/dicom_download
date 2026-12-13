@@ -60,7 +60,8 @@ def test_single_file_multiframe_ct_is_not_blindly_certified(ct,tmp_path,monkeypa
     client,files,sample=ct;f=files[0];d=pydicom.dcmread(f);d.NumberOfFrames=2;d.PixelData=np.arange(16*24*2,dtype=np.uint16).tobytes();d.save_as(f)
     if engine=='dcm2niix':
         def run(cmd,**kw):
-            if '-h' not in cmd:nib.save(nib.Nifti1Image(np.ones((16,24,2)),np.eye(4)),tmp_path/'CT.nii.gz')
+            if '-h' not in cmd:
+                nib.save(nib.Nifti1Image(np.ones((16,24,2)),np.eye(4)),Path(cmd[cmd.index('-o')+1])/'CT.nii.gz')
             return SimpleNamespace(returncode=0,stdout='',stderr='')
         monkeypatch.setattr(convert,'_run_subprocess_with_timeout',run)
         result=convert.convert_with_dcm2niix(client,str(tmp_path),'CT',[f],d,'CT')
@@ -76,7 +77,7 @@ def test_single_frame_ct_still_passes_source_pixel_verification(ct,tmp_path,monk
         def run(cmd,**kw):
             if '-h' not in cmd:
                 affine,_=convert.build_dicom_truth_affine([sample])
-                nib.save(nib.Nifti1Image(sample.pixel_array[:,:,None],affine),tmp_path/'CT.nii.gz')
+                nib.save(nib.Nifti1Image(sample.pixel_array[:,:,None],affine),Path(cmd[cmd.index('-o')+1])/'CT.nii.gz')
             return SimpleNamespace(returncode=0,stdout='',stderr='')
         monkeypatch.setattr(convert,'_run_subprocess_with_timeout',run)
         result=convert.convert_with_dcm2niix(client,str(tmp_path),'CT',[f],sample,'CT')

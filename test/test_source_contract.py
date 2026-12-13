@@ -4,7 +4,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from PIL import Image
-from openpyxl import load_workbook
+from openpyxl import load_workbook,Workbook
 from src.research_export.cohorts import CohortDenied,atomic,canonical,read_json
 from src.research_export.cohort_worker import CohortWorker
 from src.research_export import source_contract
@@ -107,6 +107,53 @@ def test_mr_auxiliary_policy_does_not_publish_an_unproven_or_empty_check(cohort,
  row=w.ledger.state(s['cohort_id'])['cases'][0]
  assert row['state']=='HOLD' and row['reason']=='SOURCE_FORMAT_VALIDATION_REJECTED'
  assert not list(Path(c['grant_directory']).glob('*.json'))
+
+
+@pytest.mark.parametrize('mode',['required','no_required_volume'])
+def test_breast_check_retains_usable_volume_for_qc_without_assuming_failed_series_role(cohort,mode):
+ c,s=cohort
+ s['project_id']='breast_cancer'
+ c,s,w,_,src,_,_=run_ready((c,s),source=MrAuxiliaryLegacy(mode))
+ row=w.ledger.state(s['cohort_id'])['cases'][0]
+ assert len(src.submissions)==1
+ if mode=='no_required_volume':
+  assert row['state']=='HOLD' and row['reason']=='SOURCE_FORMAT_VALIDATION_REJECTED'
+  assert not list(Path(c['grant_directory']).glob('*.json'))
+  return
+ assert row['state']=='PUBLISHED'
+ manifest=read_json(Path(c['exports'])/'published'/row['export_id']/'manifest.json')
+ assert manifest['authorization']['validation']=='FORMAT_PARTIAL_QC_ONLY'
+ assert manifest['authorization']['partial_publication']=={'requires_project_review':True}
+ assert all(item['publication_role']=='QC_ONLY' for item in manifest['artifacts'])
+ assert any(item['format']=='.nii.gz' for item in manifest['artifacts'])
+ assert all(item['role']=='UNKNOWN' for item in manifest['excluded_files'])
+ evidence=read_json(w.paths(s,row)/'source-contract-evidence.json')
+ assert evidence['excluded_files']==manifest['excluded_files']
+
+
+def test_breast_workbook_retains_report_join_keys_and_mri_metadata(tmp_path):
+ from src.research_export.publish import clean_excel
+
+ src,dst=tmp_path/'source.xlsx',tmp_path/'export.xlsx'
+ book=Workbook()
+ book.active.append(['PatientID','AccessionNumber','SeriesDescription','AcquisitionTime','EchoTime',
+                     'TemporalPositionIdentifier','dynamicPhase','PatientName','PatientTelephoneNumbers',
+                     '身份证号','Patient_Address'])
+ book.active.append(['000111','00A-222','DCE native','123015',2.3,4,'POST','Name 1','Phone 1','Card 1','Address 1'])
+ book.active.append([112,'00A-222','DCE delayed','123016',2.3,5,'POST','Name 2','Phone 2','Card 2','Address 2'])
+ book.active['A3'].number_format='000000'
+ book.save(src)
+ book.close()
+ clean_excel(src,dst,'opaque',breast_mri=True)
+ clean=load_workbook(dst,read_only=True)
+ try:
+  rows=list(clean.active.values)
+  assert rows==[('ResearchID','PatientID','AccessionNumber','SeriesDescription','AcquisitionTime',
+                 'EchoTime','TemporalPositionIdentifier','dynamicPhase'),
+                ('opaque','000111','00A-222','DCE native','123015',2.3,4,'POST'),
+                ('opaque',112,'00A-222','DCE delayed','123016',2.3,5,'POST')]
+  assert clean.active['B3'].number_format=='000000'
+ finally:clean.close()
 
 
 @pytest.mark.parametrize('mode',['qc','wrong_accession','source_changed','previous_publication'])

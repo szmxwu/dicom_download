@@ -1,4 +1,6 @@
-> Historical MR-debugging record. For H217 maintenance use [the project-only workflow](H217_MIGRATION_AND_PROJECT_OPS_20261112.md). The old general SSH/git-pull/pkill/raw-log steps below are not H217 procedures; AGENTS.md D20 remains authoritative.
+2026-12-13，[217 自动按需取图](H217_POOLED_DISPATCH_20261213.md)已部署在 211 与 217。三台来源不需随本次控制服务升级。发布入口、验收和回退边界见该说明。
+
+> 下文是历史 MR 排障记录。2026-12-13 起维护 193、A800、136 请查[当前发布流程](../deploy/project_ops/skill/SKILL.md)与[193 双账本核验及三端验收](H193_RELEASE_AND_CMOVE_20261213.md)。旧 SSH、git pull、pkill 及原始日志导出步骤已停用，重启遵循 D20。
 
 2026-11-12 当前193使用dicom-app普通服务身份，旧wmx手工启动方式已退役。日常恢复优先使用固定接口，见[自主恢复与隔离](H217_DOWNLOAD_AUTORECOVERY_AND_H193_ISOLATION_20261112.md)。
 

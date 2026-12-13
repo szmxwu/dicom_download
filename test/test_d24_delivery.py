@@ -8,6 +8,7 @@ import ast
 import logging
 import shutil
 import socket
+import stat
 import sys
 import time
 import zipfile
@@ -339,6 +340,17 @@ def test_failed_cleanup_is_recursive_and_fail_closed(tmp_path, monkeypatch):
         unified._drop_failed_series_files(info, {'bad': 'synthetic'})
 
 
+def _assert_readable_result_zip(path):
+    info = Path(path).stat()
+    if sys.platform == 'win32':
+        # Windows chmod controls the read-only attribute, not POSIX group bits.
+        assert not (info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+    else:
+        assert info.st_mode & 0o777 == 0o640
+    with zipfile.ZipFile(path) as archive:
+        assert archive.read('converted.nii.gz') == b'synthetic'
+
+
 def test_result_zip_has_owner_readable_permissions(tmp_path):
     source = tmp_path / 'source'
     source.mkdir()
@@ -346,9 +358,7 @@ def test_result_zip_has_owner_readable_permissions(tmp_path):
 
     zip_path = create_result_zip(str(source), 'synthetic-task', str(tmp_path / 'out'))
 
-    assert Path(zip_path).stat().st_mode & 0o777 == 0o640
-    with zipfile.ZipFile(zip_path) as archive:
-        assert archive.read('converted.nii.gz') == b'synthetic'
+    _assert_readable_result_zip(zip_path)
 
 
 def test_cached_zip_has_owner_readable_permissions(tmp_path):
@@ -363,5 +373,5 @@ def test_cached_zip_has_owner_readable_permissions(tmp_path):
     result = copy_from_cache(str(cache_dir), str(target_dir), 'task')
 
     assert result['success'] is True
-    assert (cache_dir / 'result.zip').stat().st_mode & 0o777 == 0o640
-    assert Path(result['result_zip']).stat().st_mode & 0o777 == 0o640
+    _assert_readable_result_zip(cache_dir / 'result.zip')
+    _assert_readable_result_zip(result['result_zip'])

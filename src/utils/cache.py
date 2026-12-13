@@ -7,6 +7,7 @@
 """
 
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -14,11 +15,13 @@ import stat
 import threading
 import time
 import logging
+import zipfile
 from functools import wraps
 from typing import Optional, Dict
 
 from src.utils.offload import run_cpu_bound
-from src.core.constants import get_filter_rules_fingerprint, CONVERSION_GEOMETRY_VERSION
+from src.core.constants import is_overlay_output, get_filter_rules_fingerprint, CONVERSION_GEOMETRY_VERSION
+from src.core.mr_stacks import validate_archive as validate_mr_archive
 
 # 使用共享 logger（项目约定），保证缓存步骤的耗时在 app.log 中可见
 logger = logging.getLogger('DICOMApp')
@@ -42,12 +45,17 @@ def _link_or_copy(src: str, dst: str) -> None:
 
 def _copytree_link(src_dir: str, dst_dir: str) -> int:
     """递归复制目录树，文件层面优先硬链接。返回文件数。"""
+    def fail(error):
+        raise error
+
     count = 0
-    for root, _dirs, files in os.walk(src_dir):
+    for root, _dirs, files in os.walk(src_dir, onerror=fail):
         rel = os.path.relpath(root, src_dir)
         out_root = dst_dir if rel == '.' else os.path.join(dst_dir, rel)
         os.makedirs(out_root, exist_ok=True)
         for name in files:
+            if is_overlay_output(name):
+                continue
             _link_or_copy(os.path.join(root, name), os.path.join(out_root, name))
             count += 1
     return count
@@ -130,6 +138,7 @@ def _compute_param_hash(accession_number: str, options: Dict) -> str:
         "modality_filter": options.get("modality_filter"),
         "min_series_files": options.get("min_series_files"),
         "exclude_derived": options.get("exclude_derived", True),
+        "research_volumes": options.get("research_volumes") is True,
         "output_format": options.get("output_format", "nifti"),
         "conversion_geometry": CONVERSION_GEOMETRY_VERSION if options.get("output_format", "nifti") == "nifti" else None,
         "auto_metadata": options.get("auto_metadata", True),
@@ -176,7 +185,7 @@ _cache_evicting_paths = set()
 
 
 def _cache_path_key(path):
-    return os.path.abspath(path)
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _try_mark_cache_active(path):
@@ -209,17 +218,62 @@ def _unmark_evicting(path):
 
 def _cache_operation_guard(func):
     """保存/读取与 LRU 删除互斥；冲突时安全回退到 PACS 或下次重试。"""
+    signature = inspect.signature(func)
+
     @wraps(func)
-    def wrapper(cache_dir, *args, **kwargs):
+    def wrapper(*args, **kwargs):
+        cache_dir = signature.bind(*args, **kwargs).arguments['cache_dir']
         if not _try_mark_cache_active(cache_dir):
             if func.__name__ == 'save_to_cache':
                 return False
             return {'success': False, 'error': 'cache operation in progress'}
         try:
-            return func(cache_dir, *args, **kwargs)
+            return func(*args, **kwargs)
         finally:
             _unmark_cache_active(cache_dir)
     return wrapper
+
+
+def _verify_receipt(summary):
+    # Do not infer retrieval success from a directory or a readable ZIP.
+    if not isinstance(summary, dict) or summary.get('index_excluded_instances', 0):
+        return False
+    counters = ('total_series', 'completed_series', 'failed_series',
+                'unattempted_series', 'filtered_series', 'stored_instances')
+    if any(type(summary.get(key)) is not int or summary[key] < 0 for key in counters):
+        return False
+    return (summary['total_series'] == summary['completed_series'] > summary['filtered_series']
+            and summary['failed_series'] == summary['unattempted_series'] == 0
+            and summary['stored_instances'] > 0)
+
+
+def _plan_digest(series_metadata):
+    """Stable across PACS ordering changes. Unknown counts require a fresh retrieval."""
+    rows = []
+    for series in series_metadata or ():
+        count = series.get('NumberOfSeriesRelatedInstances') or 0
+        if count <= 0:
+            return None
+        rows.append((series['StudyInstanceUID'], series['SeriesInstanceUID'], int(count),
+                     series.get('Modality'), series.get('SeriesDescription')))
+    if not rows:
+        return None
+    return hashlib.sha256(json.dumps(sorted(rows), separators=(',', ':')).encode()).hexdigest()
+
+
+def _cache_receipt(cache_dir, plan_digest=None):
+    try:
+        with open(os.path.join(cache_dir, 'retrieval.json'), encoding='utf-8') as handle:
+            receipt = json.load(handle)
+        if (isinstance(receipt, dict) and receipt.get('version') == 1
+                and _verify_receipt(receipt.get('summary'))
+                and receipt.get('plan_sha256')
+                and (plan_digest is None or receipt['plan_sha256'] == plan_digest)
+                and receipt.get('zip_bytes') == os.path.getsize(os.path.join(cache_dir, 'result.zip')) > 0):
+            return receipt['summary']
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def cache_exists(cache_dir: str) -> bool:
@@ -229,21 +283,43 @@ def cache_exists(cache_dir: str) -> bool:
     organized_dir = os.path.join(cache_dir, "organized")
     zip_file = os.path.join(cache_dir, "result.zip")
     excel_file = os.path.join(cache_dir, "metadata.xlsx")
-    has_organized = os.path.isdir(organized_dir) and any(os.listdir(organized_dir))
+    has_organized = os.path.isdir(organized_dir)
     has_zip = os.path.isfile(zip_file)
     has_excel = os.path.isfile(excel_file)
-    valid = has_organized and has_zip and has_excel
+    valid = has_organized and has_zip and has_excel and _cache_receipt(cache_dir) is not None
     if valid:
-        logger.info(f"[CACHE] Cache hit: {cache_dir}")
+        logger.debug('[CACHE] Cached result available for plan check')
     return valid
 
 
 @_cache_operation_guard
-def copy_from_cache(cache_dir: str, target_dir: str, task_id: str) -> Dict:
+def copy_from_cache(cache_dir: str, target_dir: str, task_id: str, *, series_metadata=None) -> Dict:
     """从缓存复制结果到任务目录。"""
     organized_dir = os.path.join(cache_dir, "organized")
     zip_file = os.path.join(cache_dir, "result.zip")
     excel_file = os.path.join(cache_dir, "metadata.xlsx")
+
+    # Recheck under the same lock as saves and eviction.
+    plan = _plan_digest(series_metadata)
+    receipt = _cache_receipt(cache_dir, plan)
+    if series_metadata is not None and (not plan or not receipt or receipt['total_series'] != len(series_metadata)
+                                        or not os.path.isfile(excel_file)):
+        return {'success': False, 'error': 'cache retrieval plan missing or changed'}
+    try:
+        with zipfile.ZipFile(zip_file) as archive:
+            validate_mr_archive(archive)
+            if any(is_overlay_output(item.filename) for item in archive.infolist()):
+                return {'success': False, 'error': 'cached overlay in converted archive'}
+            if series_metadata is not None:
+                with os.scandir(organized_dir) as items:
+                    folders = {item.name for item in items if item.is_dir(follow_symlinks=False)}
+                archived = {item.filename.split('/', 1)[0] for item in archive.infolist()
+                            if '/' in item.filename and item.file_size
+                            and item.filename.lower().endswith(('.nii.gz', '.nii', '.npz', '.dcm'))}
+                if folders != archived or len(folders) != receipt['total_series'] - receipt['filtered_series']:
+                    return {'success': False, 'error': 'cached series count mismatch'}
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return {'success': False, 'error': 'invalid cached archive'}
 
     # 目标路径
     target_organized = os.path.join(target_dir, "organized")
@@ -295,6 +371,7 @@ def copy_from_cache(cache_dir: str, target_dir: str, task_id: str) -> Dict:
 
     return {
         "success": True,
+        "retrieval": receipt,
         "organized_dir": target_organized,
         "excel_file": target_excel,
         "result_zip": target_zip,
@@ -305,8 +382,12 @@ def copy_from_cache(cache_dir: str, target_dir: str, task_id: str) -> Dict:
 
 @_cache_operation_guard
 def save_to_cache(source_dir: str, cache_dir: str, zip_path: Optional[str] = None,
-                  excel_path: Optional[str] = None) -> bool:
+                  excel_path: Optional[str] = None, *, retrieval=None, series_metadata=None) -> bool:
     """将任务结果保存到缓存目录。"""
+    plan = _plan_digest(series_metadata)
+    if retrieval is not None and (not _verify_receipt(retrieval) or not plan
+                                  or retrieval['total_series'] != len(series_metadata)):
+        return False
     t0 = time.time()
     try:
         if os.path.exists(cache_dir):
@@ -332,6 +413,15 @@ def save_to_cache(source_dir: str, cache_dir: str, zip_path: Optional[str] = Non
         # 复制 Excel
         if excel_path and os.path.isfile(excel_path):
             _link_or_copy(excel_path, cache_excel)
+
+        if retrieval is not None:
+            # Last write is the commit point. Interrupted saves never become Web hits.
+            receipt = {'version': 1, 'summary': retrieval, 'plan_sha256': plan,
+                       'zip_bytes': os.path.getsize(cache_zip)}
+            pending = os.path.join(cache_dir, 'retrieval.tmp')
+            with open(pending, 'w', encoding='utf-8') as handle:
+                json.dump(receipt, handle)
+            os.replace(pending, os.path.join(cache_dir, 'retrieval.json'))
 
         logger.info(
             f"[CACHE] Saved to cache: {cache_dir} "

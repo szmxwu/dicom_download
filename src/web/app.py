@@ -92,7 +92,7 @@ import secrets
 
 # 导入我们的DICOM处理客户端
 from src.client.unified import DICOMDownloadClient
-from src.utils.packaging import create_result_zip
+from src.utils.packaging import apply_renames, create_batch_zip, create_result_zip
 # monkey_patch 已完成（见文件头部），此处导入 offload 是安全的。
 # create_result_zip/save_to_cache 涉及 GB 级磁盘读写，在 contended HDD 上的
 # 阻塞式 read/write 会把整个 eventlet hub 冻住（页面"卡死"），必须经 tpool 卸载。
@@ -103,9 +103,10 @@ from src.utils.cache import (
     CACHE_DIR_NAME
 )
 from src.core.constants import (
-    DEFAULT_DERIVED_SERIES_KEYWORDS,
+    DEFAULT_DERIVED_SERIES_KEYWORDS, OUTPUT_FILTER_VERSION, RESEARCH_VOLUME_VERSION,
     get_derived_keywords
 )
+from src.core.mr_stacks import POLICY_VERSION as MR_RECONSTRUCTION_VERSION
 
 def get_base_path():
     """获取程序运行时的根目录路径，兼容 PyInstaller 打包"""
@@ -1136,6 +1137,15 @@ def _find_reusable_single_task(accession_number, options, *, capture_identity=No
     return None
 
 
+def _valid_volume_options(options):
+    """Do not silently fall back to ordinary processing for an invalid research request."""
+    if not isinstance(options, dict) or type(options.get('research_volumes', False)) is not bool:
+        return False
+    return (not options.get('research_volumes')
+            or (options.get('auto_organize', True) is True
+                and options.get('output_format', 'nifti') in ('nifti', 'npz')))
+
+
 @app.route('/api/process/single', methods=['POST'])
 def process_single():
     """处理单个AccessionNumber"""
@@ -1148,7 +1158,7 @@ def process_single():
         if not accession_number:
             return jsonify({'error': 'Please provide AccessionNumber'}), 400
 
-        if not isinstance(options, dict):
+        if not _valid_volume_options(options):
             return jsonify({'error': 'Invalid processing options'}), 400
         capture = None
         if 'research_ct_capture' in data:
@@ -1216,6 +1226,8 @@ def process_batch():
 
         if not accession_numbers:
             return jsonify({'error': 'Please provide AccessionNumber list'}), 400
+        if not _valid_volume_options(options):
+            return jsonify({'error': 'Invalid processing options'}), 400
 
         # INFO 级审计：记录提交来源与完整 options（accession 列表可能很长，只记数量）
         logger.info(f"process_batch submit: IP={request.remote_addr}, accessions={len(accession_numbers)}, options={options}")
@@ -1256,21 +1268,28 @@ def process_upload():
         
         if not file.filename.lower().endswith('.zip'):
             return jsonify({'error': 'Only ZIP files are supported'}), 400
-        
-        # 保存上传的文件
-        filename = secure_filename(file.filename)
-        timestamp = int(time.time())
-        filename = f"{timestamp}_{filename}"
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(filepath)
+
+        if ('research_volumes' in request.form
+                and request.form['research_volumes'].strip().lower() not in ('true', 'false')):
+            return jsonify({'error': 'Invalid research_volumes option'}), 400
         
         # 获取处理选项
         options = {}
         for key in request.form:
-            options[key] = request.form[key] == 'true'
-        
-        # 创建任务
+            if key == 'output_format' and request.form[key] in ('nifti', 'npz'):
+                options[key] = request.form[key]
+            else:
+                options[key] = request.form[key].strip().lower() == 'true'
+        if not _valid_volume_options(options):
+            return jsonify({'error': 'Invalid processing options'}), 400
+
+        # Keep simultaneous ordinary and research uploads with the same name separate.
         task_id = str(uuid.uuid4())
+        filename = f"{task_id}_{secure_filename(file.filename)}"
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(filepath)
+
+        # 创建任务
         task = ProcessingTask(task_id, 'upload', {
             'filepath': filepath,
             'filename': filename,
@@ -1322,6 +1341,10 @@ def get_queue_status():
     """获取任务队列状态"""
     try:
         status = _get_queue_status()
+        status['pacs_retrieval_version'] = 2
+        status['mr_reconstruction_version'] = MR_RECONSTRUCTION_VERSION
+        status['output_filter_version'] = OUTPUT_FILTER_VERSION
+        status['research_volume_version'] = RESEARCH_VOLUME_VERSION
         # 添加活跃任务列表
         active_tasks = []
         pending_tasks = []
@@ -1472,7 +1495,7 @@ def cancel_task(task_id):
 def download_result(task_id, file_type):
     """下载处理结果"""
     task = processing_tasks.get(task_id)
-    if not task or not task.result:
+    if not task or task.status != 'completed' or not task.result:
         logger.warning(f"下载请求失败: 任务不存在或无结果 - task_id={task_id}")
         return jsonify({'error': 'Result file not found'}), 404
     
@@ -2133,7 +2156,7 @@ def process_single_task(task):
                 step_name = f"Downloading series {current_series}/{total_series}: {series_name}"
                 task.update_status('running', progress_pct, step_name)
                 if current_series % 3 == 0 or current_series == total_series:  # 每3个series记录一次日志，避免日志过多
-                    task.add_log(f"Downloaded {current_series}/{total_series} series: {series_name}")
+                    task.add_log(f"Verified {current_series}/{total_series} series: {series_name}")
             except InterruptedError:
                 raise
             except Exception as e:
@@ -2144,11 +2167,15 @@ def process_single_task(task):
         # 获取参数
         accession_number = task.parameters['accession_number']
         options = task.parameters.get('options', {})
+        capture = getattr(task, 'research_ct_capture', None)
+        task_client.research_volumes = options.get('research_volumes') is True or bool(capture)
+        if not options.get('auto_organize', True) and options.get('output_format') != 'dicom':
+            raise ValueError('Conversion requires auto_organize')
 
         # 获取过滤参数
         modality_filter = options.get('modality_filter')
         min_series_files = options.get('min_series_files')
-        exclude_derived = options.get('exclude_derived', True)  # 默认启用衍生序列过滤
+        exclude_derived = task_client.research_volumes or options.get('exclude_derived', True)
         derived_keywords = _parse_derived_keywords(options)  # 仅本任务生效的关键词覆盖
         if derived_keywords is not None:
             # 覆盖语义（整体替换默认列表），记录完整内容便于事后排查过滤漏网
@@ -2173,29 +2200,6 @@ def process_single_task(task):
         result_dir = os.path.join(app.config['RESULT_FOLDER'], task.task_id)
         os.makedirs(result_dir, exist_ok=True)
         task.add_log(f"Created result directory: {result_dir}")
-
-        # --- 磁盘缓存检查 ---
-        capture = getattr(task, 'research_ct_capture', None)
-        if capture is None:
-            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options)
-        else:
-            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options, capture_identity=capture[:2])
-        if cache_exists(cache_dir):
-            task.update_status('running', 30, 'Loading from disk cache')
-            task.add_log(f"Cache hit for {accession_number}, loading from disk...")
-            try:
-                cached_results = copy_from_cache(cache_dir, result_dir, task.task_id)
-                if cached_results.get('success'):
-                    task.result = cached_results
-                    task.update_status('completed', 100, 'Completed (from cache)')
-                    task.add_log('✅ Loaded from disk cache successfully!', 'success')
-                    task.end_time = time.time()
-                    _record_task_completion(task)
-                    logger.info(f"Task {task.task_id} loaded from cache: {cache_dir}")
-                    return
-            except Exception as e:
-                task.add_log(f"Cache load failed, will download from PACS: {e}", 'warning')
-                logger.warning(f"Cache load failed for {task.task_id}: {e}")
 
         # 设置处理步骤
         task.steps = ['Connect Service', 'Query Data', 'Download Files', 'Organize Files', 'NIfTI Conversion', 'Extract Metadata']
@@ -2230,7 +2234,30 @@ def process_single_task(task):
         except Exception as e:
             task.add_log(f"Query failed: {str(e)}", 'error')
             raise
-        
+
+        # --- 磁盘缓存检查 ---
+        if capture is None:
+            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options)
+        else:
+            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accession_number, options, capture_identity=capture[:2])
+        if run_cpu_bound(cache_exists, cache_dir):
+            task.update_status('running', 30, 'Checking disk cache')
+            task.add_log(f"Verifying cache for {accession_number}...")
+            try:
+                cached_results = run_cpu_bound(copy_from_cache, cache_dir, result_dir, task.task_id,
+                                               series_metadata=series_metadata)
+                if cached_results.get('success'):
+                    task.result = cached_results
+                    task.update_status('completed', 100, 'Completed (from cache)')
+                    task.add_log('✅ Loaded from disk cache successfully!', 'success')
+                    task.end_time = time.time()
+                    _record_task_completion(task)
+                    logger.info(f"Task {task.task_id} loaded from cache: {cache_dir}")
+                    return
+            except Exception as e:
+                task.add_log(f"Cache load failed, will download from PACS: {e}", 'warning')
+                logger.warning(f"Cache load failed for {task.task_id}: {e}")
+
         task.update_status('running', 40, 'Downloading DICOM files')
         task.add_log('Downloading DICOM files...')
         
@@ -2249,9 +2276,10 @@ def process_single_task(task):
                 modality_filter=modality_filter,
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
-                derived_keywords=derived_keywords
+                derived_keywords=derived_keywords, series_metadata=series_metadata
             )
             
+            task.check_cancellation('after_retrieval')
             if results and results.get('success'):
                 task.update_status('running', 90, 'Generating results')
                 task.add_log('Process successful, generating results...')
@@ -2275,53 +2303,47 @@ def process_single_task(task):
                         )
                         if rename_map:
                             task.add_log('MR series folders renamed successfully')
-                            # 仅更新原有 series_info 中的序列，避免引入被 organize 过滤掉的目录
-                            if results.get('series_info'):
-                                updated_series_info = {}
-                                for old_name, info in results['series_info'].items():
-                                    new_name = rename_map.get(old_name, old_name)
-                                    new_path = os.path.join(results['organized_dir'], new_name)
-                                    if os.path.isdir(new_path):
-                                        updated_series_info[new_name] = {"path": new_path}
-                                results['series_info'] = updated_series_info
+                            apply_renames(results, rename_map)
                         else:
                             task.add_log('MR series rename skipped or failed', 'warning')
                     except Exception as rename_e:
                         logger.warning(f"MR rename error: {rename_e}")
                         task.add_log(f'MR series rename failed: {rename_e}', 'warning')
                 
-                # 创建结果ZIP文件
-                if results.get('organized_dir'):
-                    task.add_log('Creating result ZIP...')
-                    logger.info(f"Creating ZIP: source={results['organized_dir']}, task_id={task.task_id}, result_dir={app.config['RESULT_FOLDER']}")
-                    try:
-                        zip_path = run_cpu_bound(
-                            create_result_zip,
-                            results['organized_dir'],
-                            task.task_id,
-                            app.config['RESULT_FOLDER'],
-                            extra_files=[results.get('excel_file')],
-                            include_subdirs=set(results.get('series_info', {}).keys())
-                        )
-                        results['result_zip'] = zip_path
-                        task.add_log(f'Result ZIP created: {zip_path}')
-                        logger.info(f"ZIP created successfully: {zip_path}, exists={os.path.exists(zip_path)}")
-                    except Exception as zip_e:
-                        logger.error(f"Failed to create ZIP: {zip_e}", exc_info=True)
-                        task.add_log(f'Failed to create ZIP: {str(zip_e)}', 'error')
-                        raise
-                
+                task.check_cancellation('before_packaging')
+                task.add_log('Creating result ZIP...')
+                logger.info(f"Creating ZIP: source={results['organized_dir']}, task_id={task.task_id}, result_dir={app.config['RESULT_FOLDER']}")
+                try:
+                    zip_path = run_cpu_bound(
+                        create_result_zip,
+                        results['organized_dir'],
+                        task.task_id,
+                        app.config['RESULT_FOLDER'],
+                        extra_files=[results.get('excel_file')],
+                        include_subdirs=results['series_info'],
+                        retrieval=results.get('retrieval'),
+                        output_format=options.get('output_format', 'nifti'),
+                        conversion_errors=results.get('conversion_errors')
+                    )
+                    results['result_zip'] = zip_path
+                    task.add_log(f'Result ZIP created: {zip_path}')
+                    logger.info(f"ZIP created successfully: {zip_path}, exists={os.path.exists(zip_path)}")
+                except Exception as zip_e:
+                    logger.error(f"Failed to create ZIP: {zip_e}", exc_info=True)
+                    task.add_log(f'Failed to create ZIP: {str(zip_e)}', 'error')
+                    raise
+
                 # --- 保存到磁盘缓存 ---
                 try:
-                    run_cpu_bound(
-                        save_to_cache,
-                        results['organized_dir'],
-                        cache_dir,
-                        zip_path=results.get('result_zip'),
-                        excel_path=results.get('excel_file')
-                    )
-                    task.add_log(f"Saved result to disk cache")
-                    logger.info(f"Task {task.task_id} saved to cache: {cache_dir}")
+                    if results.get('retrieval', {}).get('index_excluded_instances'):
+                        task.add_log('IMAGE policy exclusions verified by query. Disk cache skipped.', 'warning')
+                    elif (results.get('retrieval') and results.get('excel_file')
+                            and not results.get('conversion_errors') and run_cpu_bound(
+                                save_to_cache, results['organized_dir'], cache_dir,
+                                zip_path=results['result_zip'], excel_path=results['excel_file'],
+                                retrieval=results['retrieval'], series_metadata=series_metadata)):
+                        task.add_log('Saved result to disk cache')
+                        logger.info(f"Task {task.task_id} saved to cache: {cache_dir}")
                 except Exception as cache_e:
                     logger.warning(f"Failed to save cache for {task.task_id}: {cache_e}")
 
@@ -2342,8 +2364,8 @@ def process_single_task(task):
                     'No files received from PACS (accession may not exist in PACS, or images unavailable)'
                 task.result = results  # Preserve structured conversion errors on failure.
                 task.add_log(f'Process failed: {error_msg}', 'error')
-                task.update_status('failed')
                 task.error = error_msg
+                task.update_status('failed')
                 
         except Exception as e:
             task.add_log(f'Error during process: {str(e)}', 'error')
@@ -2396,11 +2418,13 @@ def process_batch_task(task):
     try:
         accession_numbers = task.parameters['accession_numbers']
         options = task.parameters.get('options', {})
+        if not options.get('auto_organize', True) and options.get('output_format') != 'dicom':
+            raise ValueError('Conversion requires auto_organize')
 
         # 获取过滤参数
         modality_filter = options.get('modality_filter')
         min_series_files = options.get('min_series_files')
-        exclude_derived = options.get('exclude_derived', True)  # 默认启用衍生序列过滤
+        exclude_derived = options.get('research_volumes') is True or options.get('exclude_derived', True)
         derived_keywords = _parse_derived_keywords(options)  # 仅本任务生效的关键词覆盖
         if min_series_files is not None:
             try:
@@ -2442,6 +2466,7 @@ def process_batch_task(task):
         
         # 创建新的DICOM客户端实例并登录
         task_client = DICOMDownloadClient()
+        task_client.research_volumes = options.get('research_volumes') is True
         task_client.memory_cancel_check = task.is_cancelled
         
         # 自动登录（兼容性接口：当前DICOM客户端不做真实认证）
@@ -2479,24 +2504,32 @@ def process_batch_task(task):
             task.update_status('running', progress, f'Processing {accno} ({i+1}/{total})')
             task.add_log(f'Processing study {i+1}/{total}: {accno}')
             
-            # 创建单独的结果目录
+            # A unique per-study ZIP prevents overwriting earlier hard-linked cache files.
+            study_id = f'{task.task_id}_{i}'
             result_dir = os.path.join(app.config['RESULT_FOLDER'], task.task_id, accno)
             os.makedirs(result_dir, exist_ok=True)
 
-            # --- 磁盘缓存检查 ---
-            cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accno, options)
-            if cache_exists(cache_dir):
-                task.add_log(f"{accno}: Cache hit, loading from disk...")
-                try:
-                    cached_result = copy_from_cache(cache_dir, result_dir, task.task_id)
-                    if cached_result.get('success'):
-                        results.append(cached_result)
-                        task.add_log(f'{accno}: Loaded from cache')
-                        continue
-                except Exception as e:
-                    task.add_log(f"{accno}: Cache load failed, will download: {e}", 'warning')
-            
             try:
+                series_metadata = task_client._query_series_metadata(
+                    accno, modality_filter=modality_filter, min_series_files=min_series_files,
+                    exclude_derived=exclude_derived, derived_keywords=derived_keywords)
+                if not series_metadata:
+                    raise ValueError('No eligible series found in PACS')
+                # --- 磁盘缓存检查 ---
+                cache_dir = get_cache_dir(app.config['RESULT_FOLDER'], accno, options)
+                if run_cpu_bound(cache_exists, cache_dir):
+                    task.add_log(f"{accno}: Verifying cache...")
+                    try:
+                        cached_result = run_cpu_bound(copy_from_cache, cache_dir, result_dir, study_id,
+                                                      series_metadata=series_metadata)
+                        if cached_result.get('success'):
+                            cached_result['accession_number'] = accno
+                            results.append(cached_result)
+                            task.add_log(f'{accno}: Loaded from cache')
+                            continue
+                    except Exception as e:
+                        task.add_log(f"{accno}: Cache load failed, will download: {e}", 'warning')
+
                 result = task_client.process_complete_workflow(
                     accession_number=accno,
                     base_output_dir=result_dir,
@@ -2508,8 +2541,16 @@ def process_batch_task(task):
                     modality_filter=modality_filter,
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
-                    derived_keywords=derived_keywords
+                    derived_keywords=derived_keywords, series_metadata=series_metadata
                 )
+
+                if not result or not result.get('success'):
+                    result = result or {'error': 'PACS retrieval incomplete'}
+                    result.update(accession_number=accno, success=False)
+                    task.add_log(f"{accno}: {result.get('error')}", 'error')
+                    results.append(result)
+                    check_and_cleanup_results()
+                    continue
 
                 # --- MR 序列重命名 ---
                 if options.get('rename_mr_series') and result and result.get('organized_dir') and result.get('excel_file'):
@@ -2518,68 +2559,54 @@ def process_batch_task(task):
                             result['organized_dir'],
                             result['excel_file']
                         )
-                        # 仅更新原有 series_info 中的序列
-                        if rename_map and result.get('series_info'):
-                            updated_series_info = {}
-                            for old_name, info in result['series_info'].items():
-                                new_name = rename_map.get(old_name, old_name)
-                                new_path = os.path.join(result['organized_dir'], new_name)
-                                if os.path.isdir(new_path):
-                                    updated_series_info[new_name] = {"path": new_path}
-                            result['series_info'] = updated_series_info
+                        apply_renames(result, rename_map)
                     except Exception as rename_e:
                         task.add_log(f'{accno}: MR rename failed: {rename_e}', 'warning')
 
-                # --- 保存到磁盘缓存 ---
-                if result and result.get('success') and result.get('organized_dir'):
+                task.check_cancellation('before_study_zip')
+                result['result_zip'] = run_cpu_bound(
+                    create_result_zip, result['organized_dir'], study_id, result_dir,
+                    extra_files=[result.get('excel_file')],
+                    include_subdirs=result['series_info'], retrieval=result.get('retrieval'),
+                    output_format=options.get('output_format', 'nifti'),
+                    conversion_errors=result.get('conversion_errors'))
+                if result.get('conversion_errors'):
+                    task.add_log(f"{accno}: {len(result['conversion_errors'])} series failed conversion", 'warning')
+                elif result.get('retrieval', {}).get('index_excluded_instances'):
+                    task.add_log('IMAGE policy exclusions verified by query. Disk cache skipped.', 'warning')
+                elif result.get('retrieval') and result.get('excel_file'):
                     try:
-                        zip_path = None
-                        if result.get('organized_dir'):
-                            zip_path = run_cpu_bound(
-                                create_result_zip,
-                                result['organized_dir'],
-                                task.task_id,
-                                app.config['RESULT_FOLDER'],
-                                extra_files=[result.get('excel_file')],
-                                include_subdirs=set(result.get('series_info', {}).keys())
-                            )
-                            result['result_zip'] = zip_path
-                        run_cpu_bound(
-                            save_to_cache,
-                            result['organized_dir'],
-                            cache_dir,
-                            zip_path=zip_path,
-                            excel_path=result.get('excel_file')
-                        )
+                        run_cpu_bound(save_to_cache, result['organized_dir'], cache_dir,
+                                      zip_path=result['result_zip'], excel_path=result.get('excel_file'),
+                                      retrieval=result['retrieval'], series_metadata=series_metadata)
                     except Exception as cache_e:
                         logger.warning(f"Batch cache save failed for {accno}: {cache_e}")
-
                 results.append(result)
                 task.add_log(f'{accno} Process completed')
                 
+            except InterruptedError:
+                raise
             except Exception as e:
                 task.add_log(f'{accno} Process failed: {str(e)}', 'error')
-                results.append({'accession_number': accno, 'error': str(e)})
+                results.append({'accession_number': accno, 'success': False, 'error': str(e)})
 
             # 每完成一个 accession 检查一次磁盘（清理内部有并发锁，重复调用无副作用）
             check_and_cleanup_results()
 
+        task.check_cancellation('after_batch_retrieval')
         task.update_status('running', 95, 'Creating batch results')
         task.add_log("Creating batch result files...")
         
-        # 合并结果
-        batch_result_dir = os.path.join(app.config['RESULT_FOLDER'], task.task_id)
-        zip_path = run_cpu_bound(
-            create_result_zip,
-            batch_result_dir,
-            f"batch_{task.task_id}",
-            app.config['RESULT_FOLDER']
-        )
-        
-        # 计算详细的批处理统计信息
-        total_processed = len([r for r in results if r.get('success')])
-        total_failed = len([r for r in results if r.get('error')])
-        
+        total_processed = sum(bool(r.get('success')) for r in results)
+        total_failed = len(results) - total_processed
+        if not total_processed:
+            task.error = 'Batch failed: no complete studies available'
+            task.result = {'batch_results': results, 'total_processed': 0, 'total_failed': total_failed}
+            task.update_status('failed')
+            return
+        task.check_cancellation('before_batch_zip')
+        zip_path = run_cpu_bound(create_batch_zip, results, task.task_id, app.config['RESULT_FOLDER'])
+
         # 收集质量统计数据
         quality_stats = {
             'normal': 0,
@@ -2648,7 +2675,7 @@ def process_batch_task(task):
             'quality_distribution': quality_stats
         }
         
-        task.update_status('completed', 100, 'Batch process completed')
+        task.update_status('completed', 100, f'Batch completed: {total_processed} succeeded, {total_failed} failed')
         task.add_log('Batch process completed')
         task.end_time = time.time()
         _record_task_completion(task)

@@ -5,6 +5,37 @@
 集中管理跨模块共享的常量，避免重复定义。
 """
 
+import re
+
+from src.core.mr_semantics import parse_multivalue
+
+# dcm2niix reserves these suffixes for bit planes from (60xx,3000).
+# Match the final component only. Directory names and e.g. THYROID are unrelated.
+OUTPUT_FILTER_VERSION = 1
+MR_PLANE_TOLERANCE_DEG = 5
+RESEARCH_VOLUME_VERSION = 1
+_OVERLAY_FILE = re.compile(r'(?:^|_)ROI[0-9]*(?:_PREVIEW)?\.(?:NII(?:\.GZ)?|NPZ|PNG|BVAL|BVEC)$')
+_EQUALIZED_FILE = re.compile(r'_EQ(?:_[0-9]+)?(?=\.NII(?:\.GZ)?$)')
+
+
+def is_overlay_output(path):
+    name = str(path).replace('\\', '/').rsplit('/', 1)[-1].upper()
+    return bool(_OVERLAY_FILE.search(name))
+
+
+def primary_output_name(stem):
+    """Reserve the overlay suffix even when a user names a diagnostic directory ..._ROI."""
+    return stem + '_image' if is_overlay_output(stem + '.nii.gz') else stem
+
+
+def native_primary_volumes(paths):
+    """Only count acquired volumes. A paired _Eq copy is resampled, not a second acquisition."""
+    volumes = [p for p in paths if not is_overlay_output(p)]
+    names = {p.name.upper() for p in volumes}
+    return [p for p in volumes if not _EQUALIZED_FILE.search(p.name.upper())
+            or _EQUALIZED_FILE.sub('', p.name.upper()) not in names]
+
+
 CONVERSION_GEOMETRY_VERSION = '20261023-complete-ct-source-geometry-v4'
 
 # 衍生序列关键词列表（默认值）
@@ -133,6 +164,10 @@ DERIVED_KEYWORD_EXCEPTIONS = {
     # KEY 的本意是过滤 Key Images（关键图像标记），但会命中 keyhole 采集技术
     # （4D 动态增强 MRA，如 Philips 4D-TRAK keyhole）
     'KEY': ['KEYHOLE'],
+    'MPR': ['MPRAGE', 'MP RAGE'],
+    'ROI': ['THYROID', 'CHOROID', 'STEROID'],
+    'AI_': ['AI_RECON', 'AI_DENOIS', 'AI_ACCEL', 'AI_RESTOR'],
+
 }
 
 
@@ -160,67 +195,84 @@ def match_derived_keyword(series_desc, keywords=None):
     return None
 
 
+# Standard and vendor role markers take precedence over broad clinical labels
+# (e.g. ADC ROI, DWI screen capture). Do not use bare AI, FUSION or PROJECTION
+# substrings. SPAIR, DIFFUSION and some Philips diagnostic dynamics contain them.
+_ROLE_PATTERNS = {
+    'localizer': (
+        r'LOC(?:A|ATOR|ALI[ZS](?:ER|ATION))?\d*|(?:L|AAH?|AAHEAD)?SCOUTS?\d*|SURVEY|SURVIEW|'
+        r'TOPOGRAM|SCANOGRAM|PILOT|POSDISP|(?:3|THREE) *(?:PL|PLANES?|PLN)|TRIPLANAR|'
+        r'ORTHO *LOC|SMART *PREP|BOLUS *TRACK(?:ING)?'),
+    'annotation': (
+        r'ROI(?:S| *[0-9]+)?|SEG(?:MENTATION)?S?|MASKS?|LABEL *MAPS?|CONTOURS?|'
+        r'ANNOTATIONS?|OVERLAYS?|KEY *(?:IMAGES?|FRAMES?|OBJECTS?)|KO'),
+    'document': (
+        r'DOSE *(?:REPORTS?|INFO(?:RMATION)?|RECORDS?|SUMMARY|SHEETS?|SCREEN)|RDSR|'
+        r'SCREEN *(?:SAVE|SHOT|DUMP|CAPTURE)S?|SAVE *SCREEN|SECONDARY *CAPTURE|'
+        r'SNAP *SHOTS?|EXAM *CARD|REPORTS?|FILM *SHEETS?|PATIENT *PROTOCOL|'
+        r'CSA *BLACK *IMAGE'),
+    'analysis': (
+        r'(?:U?AI|CAD) *(?:RESULTS?|ANALYSIS|MARKS?|LABELS?|REPORTS?|NODULES?|'
+        r'DETECTION|FINDINGS?|LESIONS?|SEG(?:MENTATION)?|OVERLAY|OUTPUT|SCORES?)|'
+        r'CAD|UAI|HEAT *MAPS?|FUSION|FUSED|COLOR *OVERLAYS?'),
+    'projection': r'MIP|MINIP|MPR|MAX(?:IMUM)? *INTENSITY *PROJECTION|VRT|VR|RAY *SUM',
+}
+_ROLE_MATCHERS = {role: re.compile(r'(?<![A-Z0-9])(?:' + pat + r')(?![A-Z0-9])')
+                  for role, pat in _ROLE_PATTERNS.items()}
+_AUX_CHINESE = re.compile(r'定位(?:像|图|片|扫描)?|三平面|关键(?:图像|帧|像)|剂量(?:记录|报告|信息|统计)|'
+                          r'截图|截屏|感兴趣区|勾画|分割(?:图|结果|掩膜)|掩膜|人工智能(?:分析|结果)|AI *(?:分析|结果|报告|标注)')
+_CLINICAL_MAP = re.compile(
+    r'(?<![A-Z0-9])(?:(?:R *)?CB[FV]|MTT|TTP|T *MAX|ASL|P?CASL|CEREBRAL BLOOD (?:FLOW|VOLUME)|'
+    r'T[12] *(?:W|WI|MAP)|DIXON|ADC|EADC)(?![A-Z0-9])')
+_NEW_SERIES = re.compile(r'[\W_\d]*NEW[\W_]+SERIES[\W_\d]*')
+
+
+def _words(value):
+    return re.sub('[^A-Z0-9]+', ' ', str(value or '').upper()).strip()
+
+
+def auxiliary_role(value):
+    """Match explicit auxiliary roles at token boundaries, including vendor separators."""
+    if not value:
+        return ''
+    if _AUX_CHINESE.search(str(value).upper()):
+        return 'annotation'  # A role marker, never log the original free text.
+    words = _words(value)
+    return next((role for role, rx in _ROLE_MATCHERS.items() if rx.search(words)), '')
+
+
+def is_new_series(value):
+    return bool(_NEW_SERIES.fullmatch(str(value or '').strip().upper()))
+
+
 def is_derived_series(series_desc, image_type, keywords=None, modality=None):
-    """统一的衍生序列判定：ImageType 首值为 DERIVED，或 SeriesDescription 命中关键词。
+    """Return (exclude, reason) for a series description and one instance's ImageType.
 
-    查询阶段（C-FIND identifier）与接收阶段（C-STORE 首文件 dataset）共用同一套
-    规则，避免两处逻辑漂移。
-
-    ImageType[0] == 'DERIVED' 时会继续检查 DERIVED_IMAGE_TYPE_WHITELIST
-    （ImageType 其余值 + SeriesDescription），命中白名单的序列（ADC/Dixon/
-    全脊柱拼合等）保留。
-
-    modality 为 2D X 光模态（XRAY_DERIVED_TOLERANT_MODALITIES）时，
-    ImageType=DERIVED 单独不足以判衍生（DR for-presentation 图像常规即 DERIVED），
-    继续走关键词匹配。
-
-    Args:
-        series_desc: SeriesDescription 字符串（可为 None/空）
-        image_type: ImageType 值（pydicom MultiValue / list / str / None）
-        keywords: 可选，本次生效的关键词列表（每个任务可覆盖）；None 时用全局配置
-        modality: 可选，模态代码（DR/CT/MR...）；用于 X 光模态的 DERIVED 宽容
-
-    Returns:
-        (is_derived: bool, reason: str)；未判为衍生时 reason 为空串。
+    A SERIES response may describe just one MR object. Keep instance-only
+    verdicts separate so the receiver can check all objects before excluding.
     """
-    xray_tolerant = bool(modality) and str(modality).upper().strip() in XRAY_DERIVED_TOLERANT_MODALITIES
-    if image_type:
-        # pydicom MultiValue（ConstrainedList）不是 list/tuple 子类，先统一转成
-        # 普通 list——否则走下方 str 分支，白名单只查 SeriesDescription，
-        # ImageType 其余值（SUBTRACT/SPINE 等）永远漏判
-        # （2026-09-18 乳腺 DCE 减影序列误杀事故）
-        if not isinstance(image_type, (list, tuple)) and not isinstance(image_type, str):
-            try:
-                image_type = [str(v) for v in image_type]
-            except TypeError:
-                pass
-        # ImageType 第一个值才代表像素来源：DERIVED/ORIGINAL。
-        # 第二个值 PRIMARY/SECONDARY 是采集上下文，不能用于过滤。
-        if isinstance(image_type, (list, tuple)):
-            first_val = str(image_type[0]).upper().strip() if image_type else ''
-            if first_val == 'DERIVED':
-                # 白名单：ImageType 其余值是厂商语义标记（如拼合图像的 SPINE）
-                for extra_val in image_type[1:]:
-                    val_upper = str(extra_val).upper()
-                    for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                        if kw in val_upper:
-                            return False, ''
-                if series_desc:
-                    desc_upper = series_desc.upper()
-                    for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                        if kw in desc_upper:
-                            return False, ''
-                if not xray_tolerant:
-                    return True, 'ImageType=DERIVED'
-        elif 'DERIVED' in str(image_type).upper():
-            if series_desc:
-                desc_upper = series_desc.upper()
-                for kw in DERIVED_IMAGE_TYPE_WHITELIST:
-                    if kw in desc_upper:
-                        return False, ''
-            if not xray_tolerant:
-                return True, 'ImageType=DERIVED'
-    matched_kw = match_derived_keyword(series_desc, keywords=keywords)
+    desc = str(series_desc or '').upper()
+    mod = str(modality or '').strip().upper()
+    fields = parse_multivalue(image_type)
+    role = auxiliary_role(desc)
+    if role:
+        return True, 'role=' + role
+    # ImageType[1] == SECONDARY alone never implies a capture or a derived image.
+    if any(auxiliary_role(field) for field in fields[2:]):
+        return True, 'ImageType=auxiliary'
+    if mod in ('MR', 'MRI') and 'MOSAIC' in fields:
+        # Siemens stores a complete stack as one tiled image. The native
+        # converter must confirm that the tiles yield the expected 3-D grid.
+        return False, ''
+    if fields and fields[0] == 'DERIVED':
+        values = [desc, *fields[1:]]
+        if any(_CLINICAL_MAP.search(_words(value)) for value in values):
+            return False, ''
+        if any(kw.upper() in value for value in values for kw in DERIVED_IMAGE_TYPE_WHITELIST):
+            return False, ''
+        if mod not in XRAY_DERIVED_TOLERANT_MODALITIES:
+            return True, 'ImageType=DERIVED'
+    matched_kw = match_derived_keyword(desc, keywords=keywords)
     if matched_kw:
         return True, f"keyword '{matched_kw}'"
     return False, ''
@@ -251,6 +303,18 @@ def get_filter_rules_fingerprint():
         # 非图像模态过滤（2026-08-31 引入）：旧缓存条目可能含 PR/KO/SR
         # 垃圾序列（无法转换的几 KB dcm），必须失配
         'non_image_modalities': sorted(NON_IMAGE_MODALITIES),
+        # 旧版首个实例决定全组且可能在 C-MOVE 断线后缓存不完整检查。
+        # v2 also applies the existing MR policy to corroborated IMAGE metadata
+        # during CC00 repair. Those results are never used as a cache source.
+        'instance_receive_filter': 3,
+        'roles': _ROLE_PATTERNS,
+        'explicit_markers': [_AUX_CHINESE.pattern, _CLINICAL_MAP.pattern, _NEW_SERIES.pattern],
+        'plane_tolerance': MR_PLANE_TOLERANCE_DEG,
+        'research_volume': RESEARCH_VOLUME_VERSION,
+        'research_grid': 'temporal-maps-csa-v2',
+        'output_filter': OUTPUT_FILTER_VERSION,
+        'qc_profiles': 'explicit-fractional-eadc-discrete-ttp-mask-v2',
+        'native_auxiliaries': [_OVERLAY_FILE.pattern, _EQUALIZED_FILE.pattern],
     }, sort_keys=True, ensure_ascii=False)
     return hashlib.md5(payload.encode('utf-8')).hexdigest()[:8]
 

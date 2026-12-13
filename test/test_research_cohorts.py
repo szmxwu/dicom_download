@@ -81,8 +81,11 @@ class FakeLegacy:
  def submit(self,acc,profile):self.submissions.append((acc,profile));return 'a'*32
  def status(self,task):return 'completed'
  def download(self,task,path,limit,charge):
+  import nibabel as nib
   data=io.BytesIO();image=io.BytesIO();Image.fromarray(np.arange(256,dtype=np.uint8).reshape(16,16)).save(image,format='PNG')
-  with zipfile.ZipFile(data,'w') as z:z.writestr('PRIVATE_PATH/preview.png',image.getvalue());z.writestr('metadata_private.json','PRIVATE_ID')
+  with zipfile.ZipFile(data,'w') as z:
+   z.writestr('PRIVATE_PATH/image.nii',nib.Nifti1Image(np.arange(512,dtype=np.int16).reshape(8,8,8),np.eye(4)).to_bytes())
+   z.writestr('PRIVATE_PATH/preview.png',image.getvalue());z.writestr('metadata_private.json','PRIVATE_ID')
   raw=data.getvalue();charge(len(raw));Path(path).write_bytes(raw);return len(raw)
 
 def test_new_acquisition_stays_private_without_hash_bound_review(cohort):
@@ -236,3 +239,45 @@ def test_unstarted_registration_is_not_reported_as_expired_machine_lease(cohort)
  ctl=CohortControl(c['registry'],c['ingress'],c['status'],root_owned=False)
  status=ctl.public(cid,s['certificate_sha256'])
  assert status['state']=='COHORT_REGISTERED' and status['lease_until']==0 and status['counts']['PENDING']==1
+
+
+@pytest.mark.parametrize('profile', ['nifti-v1', 'npz-v1'])
+def test_cohort_source_explicitly_requires_clean_volumes(profile):
+ source=LegacySource(local=True);posts=[]
+ def reply(path,body=None):
+  if path=='/api/queue/status':return {'research_volume_version':1}
+  posts.append(body)
+  return {'task_id':'1'*32}
+ source.json=reply
+ source.submit('SYNTHETIC',profile)
+ assert posts[0]['options']['research_volumes'] is True
+ if profile=='nifti-v1':
+  source.submit('SYNTHETIC',profile,capture_request={'signed':True})
+  assert 'research_volumes' not in posts[1]['options']
+  assert posts[1]['research_ct_capture']=={'signed':True}
+
+
+def test_worker_guards_against_previous_mr_reconstructions_and_overlay_sidecars(tmp_path):
+ archive=tmp_path/'old.zip';target=tmp_path/'clean'
+ with zipfile.ZipFile(archive,'w') as z:
+  for name in ('mixed/mr_0001_stack.nii.gz','mixed/mr_0002_part.nii.gz','mixed/preview.png',
+               'other/mr_0001_part.npz','good/adc_ROI.nii.gz','good/adc_roi1_preview.png',
+               'good/adc_roi3.npz','good/adc.npz','good/THYROID.nii.gz'):
+   z.writestr(name,name.encode())
+ files=extract_research_files(archive,target,5000)
+ assert sorted((target/f['path']).read_bytes() for f in files)==[b'good/THYROID.nii.gz',b'good/adc.npz']
+
+
+def test_source_rejects_legacy_web_before_submit_and_does_not_publish_workbook_only(tmp_path):
+ source=LegacySource(local=True)
+ calls=[]
+ source.json=lambda path,body=None:calls.append((path,body)) or {}
+ with pytest.raises(CohortDenied,match='SOURCE_VOLUME_POLICY_UNAVAILABLE'):
+  source.submit('SYNTHETIC','nifti-v1')
+ assert calls==[('/api/queue/status',None)]
+ archive=tmp_path/'old.zip'
+ with zipfile.ZipFile(archive,'w') as z:
+  z.writestr('mixed/mr_0001_part.nii.gz',b'partial')
+  z.writestr('data.xlsx',b'xlsx')
+ with pytest.raises(CohortDenied,match='NO_RESEARCH_ARTIFACTS'):
+  extract_research_files(archive,tmp_path/'out',500)

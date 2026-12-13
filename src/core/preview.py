@@ -16,6 +16,7 @@ import numpy as np
 import nibabel as nib
 from PIL import Image, ImageDraw, ImageFont
 from typing import Tuple, Optional, Callable, List
+from src.core.constants import is_overlay_output
 from dotenv import load_dotenv
 
 logger = logging.getLogger('DICOMApp')
@@ -1570,8 +1571,9 @@ def generate_series_preview(
             if output_file:
                 output_files = [output_file]
 
+        output_files = [f for f in output_files if not is_overlay_output(f)]
         if not output_files:
-            output_files = conversion_result.get('output_files', [])
+            output_files = [f for f in conversion_result.get('output_files', []) if not is_overlay_output(f)]
 
         if not output_files:
             return None

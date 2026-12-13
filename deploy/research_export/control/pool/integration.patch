@@ -1,0 +1,273 @@
+--- a/core/approval_core.py
++++ b/core/approval_core.py
+@@ -297,6 +297,9 @@
+             policy = self._validate(row['kind'], payload)
+             if canonical(policy['summary']) != bytes(row['summary']) or policy['expires'] != row['expires']:
+                 raise Denied('POLICY_CHANGED_REINTAKE_REQUIRED')
++            if (row['kind']=='dicom_register' and 'dispatch' in payload and
++                    decision=='approve' and actor!='human_web'):
++                raise Denied('HUMAN_DECISION_REQUIRED')
+             if actor == 'pi' and (not policy['pi_allowed'] or not row['pi_allowed']):
+                 raise Denied('HUMAN_DECISION_REQUIRED')
+             next_state = 'APPROVED' if decision == 'approve' else 'DENIED'
+--- a/core/collector.py
++++ b/core/collector.py
+@@ -309,6 +309,14 @@
+  try:publish_request_states(client,config)
+  except Exception:incidents.append({'kind':'COLLECTOR','cohort_id':None,'reason':'TRANSPORT_UNAVAILABLE'})
+  projection={'version':1,'updated_at':int(time.time()),'models':model_projection(),'manual':{'state':'READY'},'cohorts':rows,'incidents':(errors+incidents)[:64]}
++ # The existing trusted collector owns the queue. Legacy requests have no pool files.
++ if (Path(config['adapter_state'])/'pools').is_dir():
++  try:
++   from dicom_pool import tick as reconcile_pools
++   from signed_delivery import SignedTransport
++   statuses=reconcile_pools(config,SignedTransport(config))
++   if statuses:projection['pools']=[{k:x[k] for k in ('project_id','state','totals') if k in x} for x in statuses[:64]]
++  except Exception:projection['pools']=[{'state':'RECONCILE_REQUIRED'}]
+  atomic(PUBLIC,projection,0o640,gid)
+  from training_intents import collect as training_intents_collect,PATH as training_intents_path
+  atomic(training_intents_path,training_intents_collect(),0o640,gid)
+--- a/core/dicom_adapter.py
++++ b/core/dicom_adapter.py
+@@ -71,7 +71,7 @@
+    from research_agent.dicom_authorization import DicomAuthorizations
+    self.research_authorizations=DicomAuthorizations(config['research_agent_workspace'])
+  def _decode(self,payload):
+-  require(type(payload) is dict and set(payload)=={'project_id','sources','origin_sha256'},'COHORT_PAYLOAD_FIELDS')
++  require(type(payload) is dict and set(payload) in ({'project_id','sources','origin_sha256'},{'project_id','sources','origin_sha256','dispatch'}),'COHORT_PAYLOAD_FIELDS')
+   require(isinstance(payload['origin_sha256'],str) and SHA.fullmatch(payload['origin_sha256']),'COHORT_PROJECT_OR_ORIGIN')
+   if payload['project_id']=='research_agent':
+    require(self.research_authorizations is not None and self.research_authorizations.verifies_registration(payload),
+@@ -100,6 +100,9 @@
+     require(isinstance(case['accession'],str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,80}',case['accession']) and case['accession'].casefold() not in all_cases,'COHORT_CASE_IDENTITY')
+     all_cases.add(case['accession'].casefold());all_ids.add(case['case_id'])
+    decoded.append((r,cases,row['cases_base64']))
++  if 'dispatch' in payload:
++   from dicom_pool import bounded_config
++   bounded_config(self.c,payload,decoded)
+   return decoded
+  def validate(self,payload):
+   rows=self._decode(payload)
+@@ -111,7 +114,7 @@
+     summary['budget_basis']='APPROVED_CASE_SET_V1';summary['legacy_byte_limits_not_active_budget']=True
+     summary['effective_limits']={'max_source_bytes':8*n*(b+4*m),'max_published_bytes':n*b,'max_download_bytes':n*(3*b+13*m)}
+    summaries.append(summary)
+-  return {'summary':{'project':payload['project_id'],'kind':'dicom_register','source_scopes':summaries,'cases':sum(r['case_count'] for r,_,_ in rows),'origin_sha256':payload['origin_sha256'],'purpose_category':'RESEARCH_IMAGE_ACQUISITION','free_text_purpose_hidden':True,'raw_case_material_hidden':True,'review_required':True,'publication_gate':'ROOT_UPSTREAM_CONTRACT_PLUS_AUTOMATIC_FORMAT_SHA_VALIDATION','independent_pixel_review':False,'post_download':'QUARANTINE_PENDING_PROJECT_ACCEPTANCE','training_authorized':False},'pi_allowed':False,'expires':min(r['expires_at'] for r,_,_ in rows)}
++  return {'summary':{'project':payload['project_id'],'kind':'dicom_register','source_scopes':summaries,**({'dispatch':payload['dispatch']} if 'dispatch' in payload else {}),'cases':sum(r['case_count'] for r,_,_ in rows),'origin_sha256':payload['origin_sha256'],'purpose_category':'RESEARCH_IMAGE_ACQUISITION','free_text_purpose_hidden':True,'raw_case_material_hidden':True,'review_required':True,'publication_gate':'ROOT_UPSTREAM_CONTRACT_PLUS_AUTOMATIC_FORMAT_SHA_VALIDATION','independent_pixel_review':False,'post_download':'QUARANTINE_PENDING_PROJECT_ACCEPTANCE','training_authorized':False},'pi_allowed':False,'expires':min(r['expires_at'] for r,_,_ in rows)}
+  def _target_reservation(self,request_id,decoded):
+   # Only the trusted receiver installs mappings. Keep a conservative, durable
+   # mirror of retained registrations; active followers are bounded separately.
+@@ -218,6 +221,9 @@
+   finally:db.close()
+  def execute(self,payload,request_id):
+   require(isinstance(request_id,str) and ID.fullmatch(request_id),'REQUEST_ID');self.validate(payload);decoded=self._decode(payload)
++  if 'dispatch' in payload:
++   from dicom_pool import reserve
++   return reserve(self,payload,request_id,decoded)
+   if payload['project_id']=='research_agent':
+    evidence = self.research_authorizations.ct_capture_registration(payload, request_id)
+   else:
+@@ -237,12 +243,14 @@
+    require(recovery['source_id'] in self.c.get('direct_sources',[]),'FORMAT_RECOVERY_ROUTE')
+   from workbook_repair import authorize_execution
+   workbook_parent=authorize_execution(self.c,self.transport,payload,request_id)
+-  reservation=self._target_reservation(request_id,decoded)
+-  try:self._claim(payload,request_id,decoded,workbook_parent=workbook_parent)
+-  except RegistrationOverlap:
+-   if old:raise RuntimeError('PARTIAL_REGISTRATION_REQUIRES_RECONCILIATION') from None
+-   raise
+-  if reservation:atomic(*reservation)
++  from dicom_pool import slot_lock
++  with slot_lock(self.c):
++   reservation=self._target_reservation(request_id,decoded)
++   try:self._claim(payload,request_id,decoded,workbook_parent=workbook_parent)
++   except RegistrationOverlap:
++    if old:raise RuntimeError('PARTIAL_REGISTRATION_REQUIRES_RECONCILIATION') from None
++    raise
++   if reservation:atomic(*reservation)
+   direct_sources = set(self.c.get('direct_sources', []))
+   require(direct_sources <= {'dicom193', 'dicom136', 'dicoma800'}, 'DIRECT_SOURCE_CONFIG')
+   routes = {r['source_id']: 'direct-v1' for r, _, _ in decoded
+@@ -319,6 +327,9 @@
+   # results and signed installation acknowledgements. Never calls register,
+   # prepare_target or install, even when a previous result is incomplete.
+   require(isinstance(request_id,str) and ID.fullmatch(request_id),'REQUEST_ID')
++  if 'dispatch' in payload:
++   from dicom_pool import observe
++   return observe(self.c,payload,request_id)
+   journal=Path(self.c['adapter_state'])/'dicom'/(request_id+'.json')
+   if not journal.exists():return None
+   state=json.loads(journal.read_text());require(state.get('request_sha256')==hashlib.sha256(canonical(payload)).hexdigest(),'REQUEST_CHANGED')
+--- a/core/plan_policy.py
++++ b/core/plan_policy.py
+@@ -13,7 +13,7 @@
+             or row.get('kind') != 'dicom_register'):
+         return []
+     s=row.get('summary',{})
+-    if s.get('project') != policy['project_id']:
++    if 'dispatch' in s or s.get('project') != policy['project_id']:
+         return []
+     scopes=s.get('source_scopes',[])
+     matches=[]
+--- a/core/web.py
++++ b/core/web.py
+@@ -44,7 +44,20 @@
+ 
+ 
+ def validate_runtime(value):
+-    exact(value,{'version','updated_at','models','manual','cohorts','incidents'})
++    fields={'version','updated_at','models','manual','cohorts','incidents'}
++    if type(value) is dict and 'pools' in value:
++        fields.add('pools')
++        pools=value['pools']
++        if type(pools) is not list or len(pools)>64:raise Denied('RUNTIME_INVALID_SCHEMA')
++        for row in pools:
++            if row=={'state':'RECONCILE_REQUIRED'}:continue
++            exact(row,{'project_id','state','totals'})
++            _enum(row['state'],{'READY','RUNNING','WAITING','COMPLETE','COMPLETE_WITH_FAILURES','EXPIRED','CANCELLED','REVOKED'})
++            _enum(row['project_id'],{'CT_YOLO','X-ray_YOLO','MR_YOLO','breast_cancer','reportQC_v2','radiology-corpus-db','NLP','platform'})
++            t=row['totals']
++            exact(t,{'total','confirmed','failed','unassigned','retryable','in_transit'})
++            if any(type(x) is not int or not 0<=x<=3000 for x in t.values()) or t['total']<sum(t[k] for k in ('confirmed','unassigned','failed','in_transit')):raise Denied('RUNTIME_INVALID_SCHEMA')
++    exact(value,fields)
+     if type(value['version']) is not int or value['version']!=1 or type(value['updated_at']) is not int or not 0<=value['updated_at']<=2**53-1:raise Denied('RUNTIME_INVALID_SCHEMA')
+     models=value['models'];exact(models,{'state','primary','backup','active'})
+     _enum(models['state'],MODEL_STATES);_enum(models['primary'],MODEL_HEALTH);_enum(models['backup'],MODEL_HEALTH);_enum(models['active'],{'A800','H193','NONE'})
+@@ -224,7 +237,14 @@
+   v.origin='由 217 提交。项目名称由申请方填写，请确认与实际课题和清单一致。';
+   v.effect='本次确认只覆盖所列检查、来源、交付格式和有效期。批内查询和续传可自主执行。若受保护的记录证实工作簿缺失，允许在原期限和剩余额度内按原来源补取一次，可能包含整项影像。新增检查和跨项目转用需另行确认。';
+   v.button='批准这份清单';
+-  for(const r of s.source_scopes||[])v.scope.push(source(r.source_id)+'：'+amount(r.case_count,'项检查')+'，'+(r.profile==='npz-v1'?'压缩研究数组':'研究影像文件')+'，单项最多 '+size(r.max_case_bytes));
++  if(s.dispatch==='pool-v1'){
++   v.title='自动调度研究影像下载';
++   v.action='申请让 217 自动下载这份清单内的 '+amount(s.cases,'项检查')+'。';
++   v.effect='批准后自动开始。清单内每项可分配给任一所列来源。仅在确认源端读图失败、常规重试耗尽且没有交付时，允许另一个来源接续一次。拒绝发布、结果不明和已完成项不会自动重下。新增检查需要另行确认。';
++   v.button='批准并自动下载';
++   const first=s.source_scopes[0];v.scope.push('可用来源为 '+s.source_scopes.map(r=>source(r.source_id)).join('、'));
++   v.scope.push((first.profile==='npz-v1'?'压缩研究数组':'研究影像文件')+'，每项最多 '+size(first.max_case_bytes)+'。核对检查号时按原清单分组，实际派单随来源负载调整。');
++  }else for(const r of s.source_scopes||[])v.scope.push(source(r.source_id)+'：'+amount(r.case_count,'项检查')+'，'+(r.profile==='npz-v1'?'压缩研究数组':'研究影像文件')+'，单项最多 '+size(r.max_case_bytes));
+  }else if(row.kind==='dicom_wait'){
+   v.title='下载受阻：申请继续等待';v.action='项目下载遇到“'+reason(s.reason)+'”，系统请求允许在现有期限内等待恢复。';v.effect='允许后登记有界等待策略；不抢占其他任务、不删除源文件、不增加额度，也不延长原授权期限。';v.origin='本机根据项目下载异常自动生成；不表示agent提交了新的下载清单。';v.button='允许继续等待';v.scope.push(source(s.source_id));
+  }else if(row.kind==='dicom_quarantine'){
+@@ -266,6 +286,7 @@
+  if(row.state==='EXECUTING')return '控制服务正在执行这项申请，尚未确认结果。';
+  if(row.state!=='SUCCEEDED')return '';
+  if(row.kind==='corpus_parser_release')return '已提交后台升级。此处表示审批和任务提交完成，不代表生产切换或长期验收已完成；项目可通过投递区读取部署结果。';
++ if(row.kind==='dicom_register'&&row.summary?.dispatch==='pool-v1')return '调度范围已批准。下方显示各批次合计的双端签收进度。';
+  if(row.kind==='dicom_register')return '下载权限登记完成。影像是否下载完成，请查看下方运行进度。';
+  if(row.kind==='dicom_quarantine')return '异常隔离操作已完成'+(Number.isFinite(r.newly_quarantined_cases)?'，本次新增隔离'+amount(r.newly_quarantined_cases,'项检查'):'')+'；失败记录保留，其余下载进度另行跟踪。';
+  if(row.kind==='dicom_wait')return '等待策略已登记。下载是否恢复，以当前运行进度为准。';
+@@ -347,6 +368,14 @@
+  try{const response=await fetch('/api/runtime',{credentials:'same-origin',cache:'no-store'}),value=await response.json();if(!response.ok)throw Error(errorLabels[value.error]||'运行进度暂时无法读取。');box.replaceChildren();system.replaceChildren();
+   if(value.status==='UNAVAILABLE'){box.append(node('p','暂时没有可信的下载进度；这不影响上方审批台账。','note warn'));detail(system,'runtime-error','技术原因',value);return}
+   const stale=value.status==='STALE',p=value.projection;if(stale)box.append(node('p','下载进度已过期或时钟异常。下面是上次记录，不能作为当前成功的依据。','note warn'));
++  for(const item of p.pools||[]){
++   const card=node('article',undefined,'card'),n=item.totals;
++   if(!n){card.append(node('p','自动调度需要核对，已保留原清单和派单记录。','note warn'));box.append(card);continue}
++   const label={READY:'准备中',RUNNING:'自动下载中',WAITING:'等待来源或回执',COMPLETE:'全部签收',COMPLETE_WITH_FAILURES:'已收尾，存在失败项',EXPIRED:'授权到期',CANCELLED:'已取消后续派单',REVOKED:'已停止后续派单'};
++   card.append(node('h3',project(item.project_id)+' · '+(label[item.state]||'待核对')));
++   card.append(node('p','已签收 '+n.confirmed+' / '+n.total+' 项，待分配 '+n.unassigned+' 项，待签收 '+n.in_transit+' 项，暂未恢复 '+n.failed+' 项。','purpose'));
++   const bar=node('progress');bar.max=n.total;bar.value=n.confirmed;bar.setAttribute('aria-label','双端签收进度');card.append(bar);box.append(card)
++  }
+   if(p.cohorts.length){
+    const relay=p.cohorts.filter(row=>row.phase!=='DIRECT'),direct=p.cohorts.filter(row=>row.phase==='DIRECT');
+    if(relay.length){box.append(node('p','以下为中转批次的源端发布进度。最近采集 '+date(value.updated_at),'muted'));for(const row of relay)box.append(runtimeCard(row,stale))}
+@@ -355,7 +384,7 @@
+     details.append(node('p','这里记录授权安装情况。取图、交付和取消状态由 217 直接向各来源查询。','muted'));
+     for(const row of direct)details.append(runtimeCard(row,stale));
+     details.addEventListener('toggle',()=>expanded.set(key,details.open));box.append(details)}
+-  }else box.append(node('p','当前没有登记到运行进度中的下载批次。','empty'));
++  }else if(!p.pools?.length)box.append(node('p','当前没有登记到运行进度中的下载批次。','empty'));
+   const dl=node('dl');field(dl,'进度记录',stale?'已过期，请等待更新':'采集正常');field(dl,'最近采集',date(value.updated_at));field(dl,'本地模型',p.models.state==='PRIMARY_READY'?'主服务目录可连接，尚不代表本次推理成功':p.models.state==='BACKUP_READY'?'备用服务目录可连接，尚不代表本次推理成功':p.models.state==='UNAVAILABLE'?'不可用，仍可人工审批':'状态待核实');field(dl,'人工页面',p.manual.state==='READY'?'可用':'状态待核实');system.append(dl);
+   for(const item of p.incidents){const cohort=p.cohorts.find(r=>r.cohort_id===item.cohort_id);system.append(node('p',(cohort?project(cohort.project)+' / '+source(cohort.source)+'：':'系统：')+reason(item.reason),'note warn'))}detail(system,'runtime-all','原始运行记录',value);
+  }catch(error){box.replaceChildren(node('p',error.message==='Failed to fetch'?'下载进度连接中断，不能据此判断任务已停止。':error.message,'note warn'))}finally{runtimeFlight=false}
+--- a/core/workbook_repair.py
++++ b/core/workbook_repair.py
+@@ -96,6 +96,13 @@
+         WHERE r.kind='dicom_register' AND r.state='SUCCEEDED' AND d.decision='approve'
+         AND json_extract(j.value,'$.cohort_id')=? LIMIT 2""",(cid,)).fetchall()
+     finally:db.close()
++    pooled=None
++    if not rows:
++        from dicom_pool import workbook_origin
++        pooled=workbook_origin(cfg,cid)
++        with sqlite3.connect((root/'ledger.sqlite3').as_uri()+'?mode=ro',uri=True) as db:
++            db.row_factory=sqlite3.Row
++            rows=db.execute("SELECT * FROM requests WHERE id=? AND kind='dicom_register' AND state='SUCCEEDED' AND actor='human_web'",(pooled[0],)).fetchall()
+     require(len(rows)==1,'ORIGINAL_APPROVAL_NOT_VERIFIED')
+     row=rows[0]
+     payload=strict_json(row['payload'])
+@@ -117,18 +124,19 @@
+                     for x in scopes),'PLAN_NOT_CONSUMED')
+     else:
+         require(row['actor']=='human_web','NO_INDEPENDENT_CASE_SCOPE')
+-    receipt=next(x for x in strict_json(row['result'])['cohorts'] if x['cohort_id']==cid)
++    receipt=pooled[1] if pooled else next(x for x in strict_json(row['result'])['cohorts'] if x['cohort_id']==cid)
+     require(receipt.get('transport')=='direct-v1' and receipt.get('profile')=='nifti-v1'
+             and receipt['source_id'] in cfg['direct_sources'] and receipt['not_before']<=now<receipt['expires_at']
+             and receipt['not_before']<=e['issued_at']<receipt['expires_at']
+             and all(receipt[k]==e[k] for k in ('project_id','source_id','spec_sha256'))
+             and payload['project_id']==receipt['project_id'] and transport.confirmed(receipt),
+             'ORIGINAL_RECEIPT_NOT_VERIFIED')
+-    srid=digest((row['id']+':'+e['source_id']).encode())[:32]
++    srid=pooled[2] if pooled else digest((row['id']+':'+e['source_id']).encode())[:32]
+     require(receipt['request_id']==srid and digest(('cohort:'+srid).encode())[:32]==cid,
+             'ORIGINAL_RECEIPT_IDENTITY')
+     decoded=DicomRegisterAdapter(cfg,transport)._decode(payload)
+-    req,cases,_=next(x for x in decoded if x[0]['source_id']==e['source_id'])
++    if pooled:req,cases=pooled[3:]
++    else:req,cases,_=next(x for x in decoded if x[0]['source_id']==e['source_id'])
+     limits=('not_before','expires_at','max_case_bytes','min_free_bytes',*LIMITS)
+     spec=dict(version=1,cohort_id=cid,project_id=payload['project_id'],backend='legacy_http',
+               source_id=req['source_id'],profile=req['profile'],certificate_sha256=cfg['certificate_sha256'],
+--- a/target217/receipt_receiver217.py
++++ b/target217/receipt_receiver217.py
+@@ -5,6 +5,7 @@
+ sys.path.insert(0,str(Path(__file__).resolve().parent/'rpc'))
+ from rpc_common import canonical,parse,read_bytes,atomic_json,Denied,directory,require,PROJECTS
+ import rpc217
++import pool_receiver
+ 
+ CONFIG=Path('/etc/research-approval-receiver/config.json')
+ STATE=Path('/var/lib/research-approval-receiver')
+@@ -90,12 +91,14 @@
+  atomic_json(path,envelope,owner=1003,gid=1003)
+ 
+ def apply(envelope,filename,public_key,ack_key):
+- if type(envelope) is not dict or set(envelope)!={'version','kind','receipt','signature'} or envelope['version']!=1 or envelope['kind']!='cohort-registration':raise ValueError('ENVELOPE_REJECTED')
++ if type(envelope) is not dict or set(envelope) not in ({'version','kind','receipt','signature'},{'version','kind','receipt','signature','dispatch'}) or envelope['version']!=1 or envelope['kind']!='cohort-registration':raise ValueError('ENVELOPE_REJECTED')
+  public_key.verify(base64.b64decode(envelope['signature'],validate=True),canonical(unsigned(envelope)))
+  receipt=envelope['receipt'];rid=receipt.get('request_id');match=PATTERN.fullmatch(filename)
+  if not match or rid!=match.group(1):raise ValueError('RECEIPT_IDENTITY')
++ if 'dispatch' in envelope:pool_receiver.scope(envelope)
+  result=rpc217.handle({'version':1,'op':'install','request_id':rid,'receipt':receipt})
+  if result.get('ok') is not True or result.get('receipt')!=receipt:raise ValueError('INSTALL_NOT_CONFIRMED')
++ if 'dispatch' in envelope:pool_receiver.remember(STATE,envelope)
+  ack={'version':1,'kind':'cohort-installed','ack':{'request_id':rid,'receipt_sha256':hashlib.sha256(canonical(receipt)).hexdigest(),'cohort_id':receipt['cohort_id'],'state':'INSTALLED','installed_at':int(time.time())}}
+  ack['signature']=base64.b64encode(ack_key.sign(canonical(ack))).decode()
+  return ack
+@@ -119,6 +122,15 @@
+    if type(files) is not list or len(files)>10000:raise ValueError('CATALOG_LIMIT')
+    for row in files:
+     name=row.get('name','')
++    if pool_receiver.STATUS.fullmatch(name):
++     marker=STATE/('processed-'+name)
++     if marker.exists():continue
++     try:
++      inbox('get',name);body,_=read_bytes(INBOX/name,32768,owner=1003)
++      pool_receiver.store_status(parse(body),name,public,STATE)
++      atomic_json(marker,{'processed':True});metrics['processed']+=1
++     except Exception:metrics['errors']+=1
++     continue
+     if BUDGET_PATTERN.fullmatch(name):
+      marker=STATE/('processed-'+name)
+      if marker.exists():continue
+@@ -155,6 +167,8 @@
+      saved['ack_sent']=True;atomic_json(record,saved);metrics['processed']+=1
+     except Exception:metrics['errors']+=1
+   except Exception:metrics['errors']+=1
++  try:metrics['errors']+=pool_receiver.relay(STATE,OUTGOING,public,ack_key,inbox)
++  except Exception:metrics['errors']+=1
+   atomic_json(STATE/'status.json',metrics)
+   time.sleep(5)
+ 

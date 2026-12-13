@@ -7,6 +7,10 @@ H217 source: `/home/research-dev/work/python/dicom_download`; Python environment
 
 `dicom193 status` returns queue counts, release records and durable job results. `dicom193 check` tests the actual unprivileged, network-isolated archive parser. These and ordinary staging/retry do not require another approval.
 
+On the managed H193 service, check `web_identity=verified`, `web_guard_ok=true`, and both queue counters before an update. The live signing policy is `TRUSTED_211_SIGNATURE` as of 2026-12-13. A changed service account or runtime hash requires trusted-side verification of the installed unit, process and approved release. Never rebuild the guard from unreviewed live files.
+
+The maintenance window covers both the relay and direct worker. Wait for `web_import_summary.ledgers=2` and `web_pending_imports=0`. Imports can still be running after the queue empties. A null count, an unknown identity, a missing ledger or an unexpected HTTP response blocks publication. Keep the original ledger, retry history, receipts and limits intact. See [the H193 release checks](../../../docs/H193_RELEASE_AND_CMOVE_20261213.md).
+
 The H217 `.env` is a development-only loopback profile. Real institutional configuration stays on H193 and trusted H211. Do not copy it, raw logs, patient uploads/downloads or original Git history into H217, Git or MCP. The maintenance API cannot read or replace production `.env`.
 
 ## Production updates
@@ -21,6 +25,8 @@ A requested production update is one release for H193 (`192.0.0.193`), A800 (`17
 4. `dicom193 restart` can restart the existing trusted web version when the queue is empty and completed upstream results have been imported; it does not accept a command, env, unit name or new code. `dicom193 maintenance --seconds 900` pauses only new H193 source submissions while existing results drain; it expires automatically. Use `--seconds 0` after maintenance. `SOURCE_RESULTS_NOT_IMPORTED`, `SERVICE_BUSY`, `RESEARCH_SERVICE_BUSY`, `LIVE_QUEUE_UNKNOWN` and source/baseline drift require explaining the actual conflict to the user; do not silently wait, kill jobs or bypass the channel. `dicom193 recover RELEASE` restores the original code after an interrupted deployment through the same channel. `rollback RELEASE` returns to the original backed-up code within that release's approval window; neither resets DICOM task/grant/budget databases. `discard RELEASE` removes only an unpublished upload.
 
 ### A800
+
+For an A800 C-MOVE failure, distinguish the request peer on port 2104 from the C-STORE return path through RH72 port 5002 to the active A800 receiver on 1103. From 211 use the [bounded RH72 check](../../../docs/H193_RELEASE_AND_CMOVE_20261213.md#限时复查) and compare UTC times with A800 storage association counts. Leave the production relay running. An idle A800 receiver can have no listener.
 
 Submit the tested, credential-free release and changed-component list to the trusted A800 DICOM maintainer through the existing 211 inbox. The maintainer deploys to the affected DICOM component after checking its live baseline and draining work. The research worker is `dicom-research-direct-worker`; the 5005 Web service is `dicom-download-a800`. Preserve runtime configuration, ledgers and unrelated containers. H217's training and Research Workbench channels have their own scope. Verify the applied version and health with the DICOM maintainer's result. The prior worker rollout is recorded in `docs/H217_DIRECT_RESEARCH_DOWNLOAD_PLAN_20261128.md`, section “2026-12-04 已确认失败自动结案”.
 

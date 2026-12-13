@@ -90,6 +90,52 @@ def test_terminal_or_abandoned_tasks_are_not_reused(status):
     assert finder('A', options) is None
 
 
+@pytest.mark.parametrize('method', ['process_single', 'process_batch'])
+@pytest.mark.parametrize('extra', [
+    {'output_format': 'dicom'}, {'auto_organize': False}, {'research_volumes': 'true'},
+    {'research_volumes': 1}, {'research_volumes': None},
+])
+def test_invalid_research_request_refused_before_queue(method, extra):
+    params = {'accession_number': 'A', 'accession_numbers': ['A'],
+              'options': {'research_volumes': True, **extra}}
+    namespace = dict(
+        request=SimpleNamespace(json=params, remote_addr='client'), logger=logging.getLogger('offline'),
+        jsonify=lambda value: value, app=SimpleNamespace(route=lambda *a, **kw: (lambda func: func)),
+        _submit_task_to_queue=Mock(),
+    )
+    valid = load_app_function('_valid_volume_options', namespace)
+    assert valid({'research_volumes': True, 'output_format': 'npz'})
+    assert valid({'research_volumes': False, 'output_format': 'dicom'})
+    assert load_app_function(method, namespace)()[1] == 400
+    namespace['_submit_task_to_queue'].assert_not_called()
+
+
+def test_research_upload_validation_and_same_name_isolation(tmp_path):
+    from werkzeug.utils import secure_filename
+    import uuid
+
+    request = SimpleNamespace(files={}, form={}, remote_addr='client')
+    namespace = dict(
+        os=os, request=request, uuid=uuid, secure_filename=secure_filename,
+        ProcessingTask=lambda key, kind, params: SimpleNamespace(parameters=params),
+        app=SimpleNamespace(route=lambda *a, **kw: (lambda func: func), config={'UPLOAD_FOLDER': tmp_path}),
+        _submit_task_to_queue=lambda task: True, processing_tasks={}, jsonify=lambda value: value,
+    )
+    load_app_function('_valid_volume_options', namespace)
+    upload = load_app_function('process_upload', namespace)
+    request.files['file'] = SimpleNamespace(filename='test.zip', save=Mock())
+    for form in [{'research_volumes': 'yes'}, {'research_volumes': 'TRUE', 'output_format': 'dicom'}]:
+        request.form = form
+        assert upload()[1] == 400
+        request.files['file'].save.assert_not_called()
+    for flag in ('true', 'false'):
+        request.form = {'research_volumes': flag}
+        request.files['file'].save = lambda path: Path(path).write_text(flag)
+        assert upload()['status'] == 'queued'
+    stored = list(namespace['processing_tasks'].values())
+    assert [Path(t.parameters['filepath']).read_text() for t in stored] == ['true', 'false']
+
+
 def test_process_single_returns_original_task_for_reconnect():
     options = {'output_format': 'nifti'}
     existing = make_task(options=options)
@@ -98,6 +144,7 @@ def test_process_single_returns_original_task_for_reconnect():
     namespace = task_namespace(existing)
     namespace['processing_tasks'] = {existing.task_id: existing}
     load_app_function('_find_reusable_single_task', namespace)
+    load_app_function('_valid_volume_options', namespace)
     namespace.update({
         'request': SimpleNamespace(
             json={'accession_number': 'A', 'options': options}, remote_addr='client'),
@@ -233,6 +280,7 @@ def test_lru_skips_entries_with_active_cache_io(tmp_path, monkeypatch):
     ('auto_metadata', True, False),
     ('auto_organize', True, False),
     ('rename_mr_series', False, True),
+    ('research_volumes', False, True),
     ('extra_derived_keywords', ['AI_'], ['OTHER']),
 ])
 def test_cache_fingerprint_covers_execution_options(option_name, left, right):
@@ -251,6 +299,7 @@ def test_concurrent_reconnects_register_only_one_task():
     namespace = task_namespace(make_task(options=options))
     namespace['processing_tasks'] = {}
     load_app_function('_find_reusable_single_task', namespace)
+    load_app_function('_valid_volume_options', namespace)
 
     class FakeProcessingTask:
         def __init__(self, task_id, task_type, parameters):

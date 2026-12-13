@@ -8,7 +8,7 @@ import numpy as np
 import pydicom
 import pytest
 from pydicom.dataset import FileDataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
+from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, SecondaryCaptureImageStorage, generate_uid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.core import convert
@@ -112,6 +112,51 @@ def test_organizer_propagates_conversion_failure(study):
     _, series_info = organize_dicom_files(client, str(folder.parent), output_format='nifti')
     assert series_info['001_DX']['conversion_error'] == 'incomplete'
     assert all(Path(p).exists() for p in files)
+
+
+def test_repeated_mr_positions_do_not_publish_residual_3d_output(study, monkeypatch):
+    """K25. Complete transport, three stacks plus one slice, no reliable phase key."""
+    from src.client.unified import _accept_series_results
+
+    client, folder, _, ds = study
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = MRImageStorage
+    ds.Modality = 'MR'
+    ds.StudyInstanceUID, ds.SeriesInstanceUID = generate_uid(), generate_uid()
+    ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+    ds.SliceThickness = 1
+    for i in range(13):
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        ds.InstanceNumber = i + 1
+        ds.ImagePositionPatient = [0, 0, i % 4]
+        ds.PixelData = (np.arange(256, dtype=np.uint16) + i).tobytes()
+        ds.save_as(folder / f'{i}.dcm')
+
+    # A failed native converter may leave a readable volume on disk.
+    residual = folder / 'partial.nii.gz'
+    writes = []
+
+    def native(cmd, **kwargs):
+        if '-h' in cmd:
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        data = np.arange(16 * 16 * 13, dtype=np.int16).reshape(16, 16, 13)
+        nib.save(nib.Nifti1Image(data, np.eye(4)), residual)
+        writes.append(nib.load(residual).shape)
+        return SimpleNamespace(returncode=1, stdout='', stderr='repeated slice locations')
+
+    monkeypatch.setattr(convert, '_run_subprocess_with_timeout', native)
+    monkeypatch.setattr(convert.time, 'sleep', lambda _: None)
+    client._retrieved_folders = {str(folder): 13}
+    client.convert_dicom_to_nifti = lambda *a, **k: convert.convert_dicom_to_nifti(client, *a, **k)
+    client._record_orientation_check = lambda *a: None
+    with np.errstate(invalid='ignore'):
+        info = process_single_series(client, str(folder), folder.name, str(folder.parent))
+    assert info['conversion_error'] and info['file_count'] == 13
+    assert len(list(folder.glob('*.dcm'))) == 13
+    assert writes and set(writes) == {(16, 16, 13)}
+    results = {}
+    assert _accept_series_results(results, {folder.name: info, 'good': {}})
+    assert set(results['conversion_errors']) == {folder.name}
+    assert {p.name for p in folder.iterdir()} == {'dicom_metadata_cache.json'}
 
 
 def test_subprocess_output_and_timeout():
