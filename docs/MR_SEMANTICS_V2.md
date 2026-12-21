@@ -26,6 +26,12 @@
 - 汇总文件为乳腺研究项目 `manifests/mr_clean_diffusion_replay_20261221.json`，含配置和源码摘要。修改前后 `mr_clean.py` 的 SHA-256 前 12 位分别为 `b339d02c0768` 和 `4831da20481d`。无 Git 提交。
 - 在下载项目根目录的 `dicom_download` 环境运行 `python -m pytest -q test/test_mr_semantics.py test/test_mr_clean_exclusions.py test/test_series_filter.py`，278 项通过。在研究盘以独立短路径作为 pytest 临时根目录运行 `python -m pytest -q test/`，1,330 项通过。另有两项 CT 协议版本失败，见 [K31](KNOWN_ISSUES.md)。
 
+### 2026-12-21 合并及部署验收
+
+以 217 独立源码和原基线 `101a899` 三方合并，保留本机已提交的增强传播证据、派生角色监督和目录重命名逻辑。语义版本提升为 `mr-semantic-v2.3`。功能提交 `fbfa803` 已推送 GitHub。217 复核 228 个受版本管理的源码、配置、测试、文档和资源文件，摘要全部一致，原文件备份保存在该机 `~/.local/state/dicom-source-sync/20261221-105708`。
+
+本机完整测试 1,338 项通过，217 专项 284 项通过，193、A800 的隔离测试各 467 项通过。193、A800 核对 96 个 Web 源码及资源摘要一致。136 Web 签名包 `991a5569257d93b898665bcafdca7d1094deb027ebba177a9135123a14771524` 状态为 APPLIED。193 和 A800 Web 补丁 `a2238f307e081c5d5f98e84fe1587201fbb71a1215bb14738ce1a32d07d45c50` 已重启验收。三台分别使用合成 DICOM 验证三个扩散输出、NIfTI、Excel 与 ZIP，均正确分类 DWI、ADC、EADC，工作簿规则版本 2.3。本次 MR 变更属于 Web 组件，独立科研进程沿用既有已发布模块版本。验收汇总在本机 `test/output/merge217_20261221/`。
+
 ## 已实现的行为
 
 保留 `process_mri_dataframe()`、`sequenceClass`、`sequenceFamily` 与标准化命名接口，
