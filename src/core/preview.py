@@ -21,6 +21,9 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger('DICOMApp')
 
+# 与 convert 两条逐文件转换路径的模态范围一致。
+_DISPLAY_XRAY = frozenset(('DR', 'MG', 'DX', 'CR', 'RF'))
+
 
 def _get_project_root() -> str:
     try:
@@ -274,7 +277,8 @@ def _estimate_window_params(dcm, image_2d: np.ndarray, modality: str) -> Tuple[f
     return low, high
 
 
-def apply_windowing(image_2d: np.ndarray, dcm, modality: str = None) -> np.ndarray:
+def apply_windowing(image_2d: np.ndarray, dcm, modality: str = None, *,
+                    display_normalized: bool = False) -> np.ndarray:
     """
     应用窗宽窗位变换
     
@@ -285,6 +289,7 @@ def apply_windowing(image_2d: np.ndarray, dcm, modality: str = None) -> np.ndarr
         image_2d: 2D 图像数组
         dcm: pydicom Dataset 对象（可选）
         modality: 模态类型（CT/MR/DX 等），用于估算默认窗宽窗位
+        display_normalized: 输入已经由转换器按源像素校正极性，只做单调窗变换。
 
     Returns:
         np.ndarray: 8位灰度图像数组
@@ -345,6 +350,10 @@ def apply_windowing(image_2d: np.ndarray, dcm, modality: str = None) -> np.ndarr
     img = np.clip(img, low, high)
     img = (img - low) / (high - low)
     img = (img * 255.0).astype(np.uint8)
+
+    # 源标签描述的是 DICOM 存储值，不能再次用于已校正的 NIfTI/NPZ。
+    if display_normalized:
+        return img
 
     # 处理 MONOCHROME1 反色
     try:
@@ -941,8 +950,16 @@ def _generate_single_preview(
     # 获取该文件特定的DICOM信息（用于窗宽窗位等）
     file_dcm = _get_file_dcm_info(preview_file, preview_idx, series_dir, sample_dcm, cache_data=cache_data)
     
-    # 应用窗宽窗位
-    image_2d = apply_windowing(image_2d, file_dcm, modality)
+    # dcm2niix 探针及 Python 回退都已经把逐文件 X 光转换为显示极性。
+    # 在缩放前比对同一网格的亮暗端，发现不一致只拒绝输出，不猜测或修补极性。
+    normalized = not is_3d and modality.upper() in _DISPLAY_XRAY
+    rendered = apply_windowing(image_2d, file_dcm, modality, display_normalized=normalized)
+    if normalized:
+        dark, bright = np.argmin(image_2d), np.argmax(image_2d)
+        if rendered.flat[dark] >= rendered.flat[bright]:
+            logger.error("[PREVIEW] normalized X-ray preview inverted or constant; refusing PNG")
+            return None
+    image_2d = rendered
     
     # 计算纵横比（仅对2D X射线图像需要调整）
     # 对于从3D volume提取的切片，像素本身已经反映真实物理尺寸，无需调整
@@ -1601,7 +1618,7 @@ def generate_series_preview(
             return preview
 
         # 判断是否为2D X射线模态
-        is_2d_xray = modality in ['DR', 'MG', 'DX', 'CR', 'RF']
+        is_2d_xray = modality in _DISPLAY_XRAY
         
         # 预加载 DICOM 元数据缓存（避免在循环中重复读取 JSON）
         if cache_data is None:

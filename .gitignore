@@ -204,6 +204,7 @@ results/
 !results/.gitkeep
 test/*
 !test/test_conversion_failures.py
+!test/test_xray_display.py
 offline_packages/*
 !offline_packages/install.ps1
 temp
@@ -214,6 +215,7 @@ test
 !test/
 test/*
 !test/test_conversion_failures.py
+!test/test_xray_display.py
 !test/test_cta_geometry_regression.py
 !test/test_orientation_fix.py
 
