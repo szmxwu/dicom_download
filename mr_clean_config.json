@@ -111,7 +111,8 @@
       },
       "T1_MAP": { "protocol_keywords": ["t1_map", "t1map"] },
       "T2_MAP": { "protocol_keywords": ["t2_map", "t2map"] },
-      "ADC": { "protocol_keywords": ["adc"] },
+      "ADC": { "protocol_keywords": ["adc", "dadc", "adcmap", "apparent diffusion coefficient"] },
+      "EADC": { "protocol_keywords": ["eadc", "eadcmap", "e-adc", "e_adc", "e adc", "expadc", "exponential adc"] },
       "FA_MAP": { "protocol_keywords": ["fa_map"] },
       "SUBTRACTION": { "protocol_keywords": ["sub", "subtract"] },
       "MRA": { "protocol_keywords": ["mra", "mrv", "tof"] },
@@ -122,7 +123,27 @@
       "MIP": { "keywords": ["mip", "minip", "minimum intensity projection", "maximum intensity projection"] },
       "MRCP": { "protocol_keywords": ["mrcp", "cholangio", "biliary"] }
     },
-    "dwi_name_keywords": ["dwi", "dwibs", "diff", "trace", "resolve_diff", "dwiblack"],
+    "diffusion_outputs": {
+      "map_image_types": {
+        "EADC": ["EADC", "EADC_MAP", "EXP_ADC", "EXPONENTIAL_ADC"],
+        "ADC": ["ADC", "ADC_MAP"],
+        "FA_MAP": ["FA", "FA_MAP", "FRACTIONAL_ANISOTROPY"]
+      },
+      "trace_image_types": ["TRACEW", "TRACE"],
+      "signal_image_types": ["DWI"],
+      "acquisition_contrasts": ["DIFFUSION"],
+      "auxiliary_keywords": [
+        "mask", "masks", "roi", "rois", "seg", "segmentation", "overlay", "contour",
+        "screen", "screenshot", "screencapture", "snapshot", "secondary capture", "key image",
+        "截图", "截屏", "掩膜", "感兴趣区", "分割图"
+      ],
+      "secondary_capture_pattern": "(?:^|[_ -])[0-9]{8}[_-][0-9]{6}\\.[0-9]{3}SC(?:$|[_ -])"
+    },
+    "dwi_name_keywords": [
+      "dwi", "ddwi", "sdwi", "edwi", "esdwi", "sedwi", "lsdwi", "msdwi",
+      "dwib", "dwibs", "vdwibs", "dwiblack", "diff", "diffusion", "trace", "tracew",
+      "resolve_diff", "ep2d_reveal", "muse", "resolve"
+    ],
     "physical_mrcp": {
       "class": "MRCP",
       "body_parts": ["ABDOMEN", "LIVER"],
@@ -203,7 +224,7 @@
     "manufacturer_default": "Other"
   },
   "dynamic": {
-    "exclude_sequence_classes": ["DWI", "DTI", "ADC", "FA", "MRS", "PWI", "ASL", "LOCALIZER", "DERIVED", "SUBTRACTION", "MAP", "fMRI_BOLD", "SWI", "T2"],
+    "exclude_sequence_classes": ["DWI", "DTI", "ADC", "EADC", "FA", "FA_MAP", "MRS", "PWI", "ASL", "LOCALIZER", "DERIVED", "SUBTRACTION", "MAP", "fMRI_BOLD", "SWI", "T2"],
     "numeric_cols": ["RepetitionTime", "EchoTime", "FlipAngle", "SliceThickness", "SeriesTime"],
     "spatial_cols": ["ImagePositionPatient", "ImageOrientationPatient"],
     "list_round_decimals": 2,
@@ -292,6 +313,7 @@
     "DWI": "DWI",
     "DTI": "DWI",
     "ADC": "ADC",
+    "EADC": "EADC",
     "MRA": "MRA",
     "SWI": "SWI",
     "PWI": "PWI",

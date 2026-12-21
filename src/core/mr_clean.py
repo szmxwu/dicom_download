@@ -12,6 +12,7 @@ MRI 数据清洗与智能分类模块
 """
 
 from typing import Optional, Dict
+from functools import lru_cache
 
 import pandas as pd
 import numpy as np
@@ -139,6 +140,8 @@ def detect_fat_suppression(row, cfg: dict):
 
 def protocol_review_reason(row, cfg: dict) -> str:
     """Flag atypical combinations against the local routine protocol."""
+    if row.get('sequenceClass') == 'UNKNOWN' and _diffusion_output(row, cfg) == 'UNKNOWN':
+        return 'diffusion_output_conflict'
     policy = cfg.get("classification", {}).get("knee_t2_fs_review", {})
     if text_value(row.get("BodyPartExamined")).upper() not in policy.get("body_parts", ()):
         return ""
@@ -416,6 +419,93 @@ def is_multiva_btfe_cor(row, cfg):
             and abs(tr - 2 * te) <= policy['tr_minus_twice_te_tolerance_ms'])
 
 
+@lru_cache(maxsize=64)
+def _diffusion_words(keywords):
+    """Cache only the configured vocabulary. Digits and vendor separators delimit names."""
+    terms = '|'.join(re.escape(str(k).upper()) for k in keywords if k)
+    return re.compile(r'(?<![A-Z])(?:' + terms + r')(?![A-Z])' if terms else r'(?!)')
+
+
+def _diffusion_output(row, cfg):
+    """Resolve the output of an acquisition, never its frame order or quantitative scale.
+
+    Empty lets the other MR rules run. UNKNOWN is a conflict and must not fall
+    through to classification by TR/TE, an inherited protocol or a sampled b.
+    """
+    rules = cfg.get('classification', {})
+    policy = rules.get('diffusion_outputs', {})
+    rule_a = rules.get('ruleA', {})
+    desc = text_value(row.get('SeriesDescription')).upper()
+    protocol = (text_value(row.get('ProtocolName')) or text_value(row.get('protocolName_lower'))).upper()
+    fields = parse_multivalue(row.get('ImageType'))
+    tokens = set(fields)
+
+    def named_map(value):
+        for label in ('EADC', 'ADC'):
+            words = rule_a.get(label, {}).get('protocol_keywords', [label])
+            if _diffusion_words(tuple(words)).search(value):
+                return label
+        return ''
+
+    # Exact VM components only. ADC_UNSPECIFIED also occurs on magnitude images.
+    def tagged(values):
+        return any(str(v).upper() in tokens for v in values)
+
+    types = policy.get('map_image_types', {'ADC': ['ADC'], 'EADC': ['EADC']})
+    maps = {label for label, values in types.items() if tagged(values)}
+    trace = tagged(policy.get('trace_image_types', ()))
+    signal = tagged(policy.get('signal_image_types', ()))
+    contrast = text_value(row.get('AcquisitionContrast')).upper()
+    diffusion = contrast in {str(v).upper() for v in policy.get('acquisition_contrasts', ())}
+    source = 'ORIGINAL' in tokens and 'DERIVED' not in tokens
+    dwi = _diffusion_words(tuple(rules.get('dwi_name_keywords', ['dwi', 'diff', 'trace'])))
+    by_name = named_map(desc)
+    # A shared protocol such as ep2d_diff_trace_ADC names both outputs.
+    # TRACEW can also appear *alongside* an explicit ADC component on the map.
+    shared = bool(by_name and desc == protocol and dwi.search(desc))
+    standard_b = number(row.get('DiffusionBValue'))
+    b = standard_b if standard_b is not None else number(row.get('b_value'))
+    # A positive standard b on an original acquisition also covers low-b
+    # images. Do not lower the threshold for legacy/private values or b=0.
+    by_b = (b is not None and b > 0 and 'DERIVED' not in tokens and (not contrast or diffusion)
+            and (b > safe_to_numeric(rules.get('dwi_b_value_min', 50))
+                 or (source and standard_b is not None)))
+    if len(maps) > 1 or (maps and by_name and not shared and by_name not in maps):
+        result = 'UNKNOWN'
+    elif maps:
+        result = next(iter(maps))
+    elif shared:
+        result = 'DWI' if trace or signal else 'UNKNOWN'
+    elif by_name:
+        result = 'UNKNOWN' if trace else by_name
+    elif trace or signal or dwi.search(desc):
+        result = 'DWI'
+    elif protocol_map := named_map(protocol):
+        result = protocol_map
+    elif diffusion or (source and 'DIFFUSION' in tokens) or dwi.search(protocol) or by_b:
+        result = 'DWI'
+    else:
+        return ''
+
+    # Retain auxiliary outputs as metadata without treating them as signal.
+    # SECONDARY alone is also used on genuine diagnostic reconstructions.
+    auxiliary = _diffusion_words(tuple(policy.get('auxiliary_keywords', ())))
+    if any(auxiliary.search(value) for value in (desc, protocol, *fields[2:])):
+        return 'DERIVED'
+    capture = policy.get('secondary_capture_pattern')
+    if (capture and {'DERIVED', 'SECONDARY'} <= tokens and number(row.get('TotalFilesInSeries')) == 1
+            and number(row.get('NumberOfFrames')) in (None, 1)
+            and not text_value(row.get('ImageOrientationPatient')) and not text_value(row.get('ImagePositionPatient'))
+            and re.search(capture, desc)):
+        return 'DERIVED'
+    if result == 'DWI':
+        dti = str(rules.get('dti_name_keyword', 'dti')).upper()
+        if dti and _diffusion_words((dti,)).search(desc + ' ' + protocol):
+            return str(rules.get('dti_class', 'DTI'))
+        return str(rules.get('dwi_class', 'DWI'))
+    return result
+
+
 def classify_sequence(row, cfg: dict):
     """
     应用层级规则，对每个序列进行分类，确定其核心名称。(版本 v3)
@@ -449,7 +539,6 @@ def classify_sequence(row, cfg: dict):
     te = safe_to_numeric(row.get('EchoTime'))
     ti = safe_to_numeric(row.get('InversionTime'))
     fa = safe_to_numeric(row.get('FlipAngle'))
-    b_val = safe_to_numeric(row.get('b_value'))
     etl = safe_to_numeric(row.get('EchoTrainLength'))
     
     base_class = 'UNKNOWN'
@@ -476,14 +565,20 @@ def classify_sequence(row, cfg: dict):
     localizer_rule = ruleA.get('LOCALIZER', {})
     localizer_keywords = [str(x).lower() for x in localizer_rule.get('protocol_keywords', ['localizer', 'survey', 'scout', 'loc'])]
     localizer_img_type = str(localizer_rule.get('refinedImageType', 'LOCALIZER'))
+    diffusion_output = _diffusion_output(row, cfg)
+    mip_rule = ruleA.get('MIP', {})
+    mip_keywords = mip_rule.get('keywords', mip_rule.get('series_description_keywords', ['mip']))
+    is_mip = any(str(k).lower() in combined_name or str(k).lower() in raw_image_type for k in mip_keywords)
     if any(k in name for k in localizer_keywords) or any(k in SeriesDescription for k in localizer_keywords) or img_type == localizer_img_type:
         base_class = 'LOCALIZER'
     elif _check_keywords('T1_MAP', ['t1_map', 't1map']):
         base_class = 'T1_MAP'
     elif _check_keywords('T2_MAP', ['t2_map', 't2map']):
         base_class = 'T2_MAP'
-    elif 'ADC' in parse_multivalue(row.get('ImageType')) or _check_keywords('ADC', ['adc']):
-        base_class = 'ADC'
+    elif diffusion_output in ('UNKNOWN', 'DERIVED'):
+        return diffusion_output
+    elif diffusion_output in ('ADC', 'EADC', 'FA_MAP') and not is_mip:
+        base_class = diffusion_output
     elif _check_keywords('FA_MAP', ['fa_map']):
         base_class = 'FA_MAP'
     elif _check_keywords('SUBTRACTION', ['sub', 'subtract']):
@@ -498,15 +593,12 @@ def classify_sequence(row, cfg: dict):
         base_class = 'MRS'
     elif any(k in SeriesDescription for k in [str(x).lower() for x in ruleA.get('BREATH MOVEMENT', {}).get('series_description_keywords', ['resp'])]):
         base_class = 'BREATH MOVEMENT'
-    elif any(
-        k in combined_name or k in raw_image_type
-        for k in [str(x).lower() for x in ruleA.get('MIP', {}).get(
-            'keywords', ruleA.get('MIP', {}).get('series_description_keywords', ['mip'])
-        )]
-    ):
+    elif is_mip:
         base_class = 'MIP'
     elif _check_keywords('MRCP', ['mrcp', 'cholangio', 'biliary']):
         base_class = 'MRCP'
+    elif diffusion_output:
+        base_class = diffusion_output
     elif is_multiva_btfe_cor(row, cfg):
         base_class = 'GRE_STEADY_STATE'
 
@@ -566,26 +658,13 @@ def classify_sequence(row, cfg: dict):
 
     # --- 规则B: 基于物理参数的核心分类 (仅当规则A未命中时执行) ---
     if base_class == 'UNKNOWN':
-        # 物理规则0: DWI关键词检查（优先于b_value检查，因为b_value可能缺失）
-        dwi_name_keywords = [str(x).lower() for x in classification_cfg.get('dwi_name_keywords',
-                              ['dwi', 'dwibs', 'diff', 'trace', 'resolve_diff', 'dwiblack'])]
-        if any(k in combined_name for k in dwi_name_keywords):
-            base_class = 'DWI'
-
-        # 物理规则1: 功能成像 (DWI, fMRI)
-        dwi_min = safe_to_numeric(classification_cfg.get('dwi_b_value_min', 50))
-        dti_keyword = str(classification_cfg.get('dti_name_keyword', 'dti')).lower()
-        dti_class = str(classification_cfg.get('dti_class', 'DTI'))
-        dwi_class = str(classification_cfg.get('dwi_class', 'DWI'))
-        if base_class == 'UNKNOWN' and b_val > dwi_min:
-            base_class = dti_class if (dti_keyword in name or dti_keyword in SeriesDescription) else dwi_class
-        elif base_class == 'UNKNOWN':
-            fmri_cfg = classification_cfg.get('fmri', {})
-            fmri_seq_token = str(fmri_cfg.get('scan_seq_token', 'ep')).lower()
-            fmri_name_keywords = [str(x).lower() for x in fmri_cfg.get('protocol_keywords', ['fmri', 'bold'])]
-            fmri_class = str(fmri_cfg.get('class', 'fMRI_BOLD'))
-            if fmri_seq_token in scan_seq and (any(k in name for k in fmri_name_keywords) or any(k in SeriesDescription for k in fmri_name_keywords)):
-                base_class = fmri_class
+        # 物理规则1: fMRI，扩散输出已在规则 A 统一判定
+        fmri_cfg = classification_cfg.get('fmri', {})
+        fmri_seq_token = str(fmri_cfg.get('scan_seq_token', 'ep')).lower()
+        fmri_name_keywords = [str(x).lower() for x in fmri_cfg.get('protocol_keywords', ['fmri', 'bold'])]
+        fmri_class = str(fmri_cfg.get('class', 'fMRI_BOLD'))
+        if fmri_seq_token in scan_seq and any(k in combined_name for k in fmri_name_keywords):
+            base_class = fmri_class
 
         # 物理规则2/3: 仅当仍未知时，继续形态学判断
         if base_class == 'UNKNOWN':
@@ -699,8 +778,6 @@ def classify_sequence(row, cfg: dict):
             base_class = 'T2_FLAIR'
         elif 'stir' in combined_name:
             base_class = 'T2_STIR'
-        elif 'dwi' in combined_name or 'diff' in combined_name or 'ep2d' in combined_name or 'trace' in combined_name or 'resolve' in combined_name or 'muse' in combined_name:
-            base_class = 'DWI'
         elif 'magic' in combined_name:
             base_class = 'T2_TSE'  # GE MAGiC: multi-contrast, closest to T2
 
@@ -876,7 +953,8 @@ def analyze_dynamic_series(df, cfg: dict, progress_callback=None):
     for idx, row in df.iterrows():
         study = text_value(row.get('StudyInstanceUID'))
         uid = text_value(row.get('SeriesInstanceUID'))
-        if not study or not uid or row.get('sequenceClass') in excluded:
+        if (not study or not uid or row.get('sequenceClass') in excluded
+                or row.get('sequenceFamily') in excluded):
             continue
         # No NA sentinel may make missing values into positive matching evidence.
         fp = [study, text_value(row.get('FrameOfReferenceUID')), row.get('sequenceClass')]

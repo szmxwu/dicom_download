@@ -153,6 +153,103 @@ def test_adc_image_type_overrides_diffusion_protocol_name(cfg, encoding):
     assert result.sequenceClass.tolist() == ['ADC', 'DWI']
 
 
+@pytest.mark.parametrize('encode', [list, str, json.dumps, lambda v: '\\'.join(v),
+                                    lambda v: MultiValue(str, v)])
+def test_diffusion_output_not_inherited_protocol_or_representative_b(cfg, encode):
+    base = row(ProtocolName='ep2d_diff', SeriesDescription='DWI b800', DiffusionBValue=800)
+    examples = [
+        (['DERIVED', 'PRIMARY', 'DIFFUSION', 'TRACEW'], 'DWI'),
+        (['ORIGINAL', 'PRIMARY', 'DWI', 'ADC'], 'ADC'),
+        (['DERIVED', 'PRIMARY', 'DIFFUSION', 'eAdC'], 'EADC'),
+        (['ORIGINAL', 'PRIMARY', 'EADC_UNSPECIFIED', 'EADC', 'UNSPECIFIED'], 'EADC'),
+        (['ORIGINAL', 'PRIMARY', 'ADC_UNSPECIFIED', 'M', 'DIFFUSION'], 'DWI'),
+        (['DERIVED', 'PRIMARY', 'DIFFUSION', 'FA'], 'FA_MAP'),
+    ]
+    cleaned = process_mri_dataframe(pd.DataFrame(
+        [dict(base, ImageType=encode(tokens)) for tokens, _ in examples]), cfg)
+    assert cleaned.sequenceClass.tolist() == [label for _, label in examples]
+    assert cleaned.sequenceFamily.tolist() == ['DWI', 'ADC', 'EADC', 'EADC', 'DWI', 'DERIVED']
+    assert cleaned.apply(generate_standardized_name, axis=1).str.startswith('EADC_').sum() == 2
+    view = build_v2_dataframe(cleaned)
+    assert view.image_role.tolist() == ['DIFFUSION', 'QUANTITATIVE_MAP', 'QUANTITATIVE_MAP',
+                                       'QUANTITATIVE_MAP', 'DIFFUSION', 'QUANTITATIVE_MAP']
+    assert view.image_role_status.eq('inferred').all()
+    assert cleaned.temporal_group.isna().all()
+
+
+def test_diffusion_evidence_and_conflicts(cfg):
+    base = row(ProtocolName='ep2d_reveal', SeriesDescription='ax', ScanningSequence='SE')
+    examples = [
+        dict(base, ImageType=['DERIVED', 'PRIMARY', 'DIFFUSION', 'TRACEW'], ProtocolName='ADC'),
+        dict(base, ImageType=['ORIGINAL', 'PRIMARY', 'DWI'], DiffusionBValue=0),
+        dict(base, ProtocolName='', AcquisitionContrast='DIFFUSION'),
+        dict(base, ProtocolName='', DiffusionBValue=10),
+        dict(base, SeriesDescription='eADC', DiffusionBValue=800),
+        dict(base, SeriesDescription='ep2d_diff_tra_ADC'),
+        dict(base, SeriesDescription='DWI b0', ProtocolName='DWI_ADC'),
+        dict(base, SeriesDescription='ep2d_diff_TRACEW', ImageType=['DERIVED', 'PRIMARY']),
+        dict(base, ImageType=['DERIVED', 'PRIMARY', 'DIFFUSION', 'ADC', 'EADC']),
+        dict(base, SeriesDescription='ADC1', ImageType=['DERIVED', 'SECONDARY', 'DIFFUSION', 'TRACEW']),
+    ]
+    out = process_mri_dataframe(pd.DataFrame(examples), cfg)
+    assert out.sequenceClass.tolist() == ['DWI'] * 4 + ['EADC', 'ADC', 'DWI', 'DWI', 'UNKNOWN', 'UNKNOWN']
+    assert out.protocolReviewReason.tolist() == [''] * 8 + ['diffusion_output_conflict'] * 2
+    v2 = build_v2_dataframe(out)
+    assert v2.image_role_status.iloc[-2:].eq('conflict').all()
+    assert v2.image_role.iloc[-2:].eq('CONFLICT').all()
+    assert not json.loads(v2.iloc[-1].supervision_mask_json)['image_role']
+    assert out.b_value.iloc[1] == 0 and pd.isna(out.b_value.iloc[0])
+
+
+def test_shared_trace_adc_name_and_map_with_trace_component(cfg):
+    name = 'ep2d_diff_3b_trace_ADC'
+    base = row(ProtocolName=name, SeriesDescription=name, DiffusionBValue=800)
+    trace = ['DERIVED', 'PRIMARY', 'DIFFUSION', 'TRACEW']
+    sources = [
+        dict(base, ImageType=trace),
+        dict(base, ImageType=trace + ['ADC']),
+        dict(base, ImageType=trace + ['EADC']),
+        dict(base, ImageType=['ORIGINAL', 'PRIMARY', 'EADC_UNSPECIFIED', 'EADC']),
+        dict(base, ImageType=['DERIVED', 'PRIMARY', 'DIFFUSION']),
+        dict(base, SeriesDescription='eADC', ImageType=['DERIVED', 'PRIMARY', 'ADC']),
+    ]
+    out = process_mri_dataframe(pd.DataFrame(sources), cfg)
+    assert out.sequenceClass.tolist() == ['DWI', 'ADC', 'EADC', 'EADC', 'UNKNOWN', 'UNKNOWN']
+    assert out.protocolReviewReason.tolist() == [''] * 4 + ['diffusion_output_conflict'] * 2
+
+
+def test_vendor_dwi_names_and_qualified_output_roles(cfg):
+    names = ['sDWI', 'seDWI', 'eDWI', 'esDWI', 'msDWI', 'lsDWI', 'vDWIBS']
+    candidates = [row(SeriesDescription=name + '_tra', ProtocolName=name, ScanningSequence='SE',
+                      RepetitionTime=5000, EchoTime=90) for name in names]
+    mc = row(SeriesDescription='DWI', ProtocolName='DWI_propeller', ImageType=['DERIVED', 'PRIMARY', 'EADC'])
+    out = process_mri_dataframe(pd.DataFrame([*candidates, mc, dict(mc, SeriesInstanceUID='1.2.3.7')]), cfg)
+    assert out.sequenceClass.tolist() == ['DWI'] * len(names) + ['EADC_MC'] * 2
+    assert out.temporal_group.isna().all()
+    assert build_v2_dataframe(out).image_role.iloc[-2:].eq('QUANTITATIVE_MAP').all()
+
+
+def test_diffusion_auxiliary_and_negative_controls(cfg):
+    source = row(ProtocolName='DWI', SeriesDescription='DWI', ImageType=['DERIVED', 'SECONDARY'])
+    screen = dict(source, SeriesDescription='DWI_20000101_120000.123SC_view', TotalFilesInSeries=1,
+                  ImagePositionPatient=None, ImageOrientationPatient=None)
+    controls = [dict(source, SeriesDescription=label) for label in
+                ('DWI MASK', 'ADC_ROI', 'eADC screen capture', 'DWI SEG', 'DWI 截图')]
+    controls.extend([screen, dict(source, ImageType=['DERIVED', 'PRIMARY', 'ADC', 'ROI'])])
+    controls.append(dict(source, SeriesDescription='ADC MIP', ImageType=['DERIVED', 'PRIMARY', 'ADC']))
+    out = process_mri_dataframe(pd.DataFrame([*controls, source, dict(screen, NumberOfFrames=24)]), cfg)
+    assert not out.sequenceFamily.iloc[:len(controls)].isin(['DWI', 'ADC', 'EADC']).any()
+    assert out.sequenceClass.iloc[len(controls) - 1] == 'MIP'
+    assert out.sequenceClass.iloc[-2:].eq('DWI').all()
+    negatives = [row(ProtocolName='', SeriesDescription=label, DiffusionBValue=0) for label in
+                 ('HeadCoil', 'ep2d', 'tracer', 'different', 'anatomy', 'bandwidth', 'PDWI')]
+    negatives.append(row(ProtocolName='', SeriesDescription='', DiffusionBValue=float('inf')))
+    negatives.append(row(ProtocolName='', SeriesDescription='', b_value=10))
+    negatives.append(row(ProtocolName='', SeriesDescription='', ImageType=['DERIVED'], DiffusionBValue=800))
+    assert not process_mri_dataframe(pd.DataFrame(negatives), cfg).sequenceFamily.isin(
+        ['DWI', 'ADC', 'EADC']).any()
+
+
 def test_dark_fluid_long_ti_is_flair_without_explicit_ir_token(cfg):
     long_ti = row(ProtocolName='t2_tse_dark-fluid_tra', SeriesDescription='t2_tse_dark-fluid_tra',
                   MRAcquisitionType='2D', ScanningSequence='SE', MagneticFieldStrength=1.5,
@@ -587,14 +684,18 @@ def test_failed_cleanup_preserves_frame_index_sidecar(tmp_path):
     assert not (series / 'partial.nii.gz').exists()
 
 
-def test_rename_updates_all_three_sheets(tmp_path):
+@pytest.mark.parametrize('component,expected', [(None, None), ('TRACEW', 'DWI'), ('ADC', 'ADC'), ('EADC', 'EADC')])
+def test_rename_updates_all_three_sheets(tmp_path, component, expected):
     from src.client.unified import DICOMDownloadClient
     organized = tmp_path / 'organized'
     old = organized / 'old'
     old.mkdir(parents=True)
     excel = tmp_path / 'metadata.xlsx'
-    pd.DataFrame([row(Modality='MR', SeriesFolder='old', SeriesNumber=1)]).to_excel(
-        excel, sheet_name='DICOM_Metadata', index=False)
+    item = row(Modality='MR', SeriesFolder='old', SeriesNumber=1)
+    if component:
+        item.update(ProtocolName='ep2d_diff', SeriesDescription='DWI',
+                    ImageType=['DERIVED', 'PRIMARY', 'DIFFUSION', component])
+    pd.DataFrame([item]).to_excel(excel, sheet_name='DICOM_Metadata', index=False)
     client = DICOMDownloadClient.__new__(DICOMDownloadClient)
     client.progress_callback = None
 
@@ -605,7 +706,11 @@ def test_rename_updates_all_three_sheets(tmp_path):
     assert (organized / new_folder).is_dir()
     with pd.ExcelFile(excel) as book:
         for sheet in ['DICOM_Metadata', 'MR_Cleaned', 'MR_Cleaned_v2']:
-            assert pd.read_excel(book, sheet).iloc[0].SeriesFolder == new_folder
+            result = pd.read_excel(book, sheet).iloc[0]
+            assert result.SeriesFolder == new_folder
+            if expected and sheet != 'DICOM_Metadata':
+                assert result.sequenceClass == result.sequenceFamily == expected
+                assert new_folder.startswith('001_' + expected + '_')
 
 
 def test_custom_propagated_phase_is_not_overwritten(cfg):

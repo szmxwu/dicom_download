@@ -6,7 +6,7 @@ import math
 import re
 
 
-RULE_VERSION = 'mr-semantic-v2.2'
+RULE_VERSION = 'mr-semantic-v2.3'
 MISSING = {'', 'nan', 'none', 'null', 'n/a', 'unknown', '<na>'}
 
 
@@ -347,13 +347,25 @@ def build_semantics(row, cfg):
     localizers = cfg.get('excluded_patterns', {}).get('localizer_keywords', [])
     role = 'LOCALIZER' if any(k.lower() in name for k in localizers) or row.get('refinedImageType') == 'LOCALIZER' else 'UNKNOWN'
     if role == 'UNKNOWN':
-        role = next((r for classes, r in [({'ADC', 'FA_MAP', 'T1_MAP', 'T2_MAP'}, 'QUANTITATIVE_MAP'),
+        # Keep the role on qualified output names such as EADC_MC.
+        family = text_value(row.get('sequenceFamily'))
+        role_class = family if family in {'ADC', 'EADC', 'DWI'} else seq
+        role = next((r for classes, r in [({'ADC', 'EADC', 'FA_MAP', 'T1_MAP', 'T2_MAP'}, 'QUANTITATIVE_MAP'),
                                          ({'DWI', 'DTI'}, 'DIFFUSION'), ({'SUBTRACTION'}, 'SUBTRACTION'),
                                          ({'MIP'}, 'PROJECTION')]
-                     if seq in classes), 'ANATOMICAL'
+                     if role_class in classes), 'ANATOMICAL'
                     if seq == 'GRE_STEADY_STATE' or seq.startswith(('T1_', 'T2_', 'PD_')) else 'UNKNOWN')
-    attrs['image_role'] = fact(role, 'inferred' if role != 'UNKNOWN' else 'unknown',
-                               evidence(row, 'ProtocolName', 'SeriesDescription', 'sequenceClass'), 'image-role')
+    role_fields = ['ProtocolName', 'SeriesDescription', 'sequenceClass']
+    conflict = text_value(row.get('protocolReviewReason')) == 'diffusion_output_conflict'
+    if conflict or role in {'DIFFUSION', 'QUANTITATIVE_MAP'}:
+        role_fields.append('ImageType')
+    if role == 'DIFFUSION':
+        role_fields.extend(['AcquisitionContrast', 'DiffusionBValue', 'b_value'])
+    if conflict:
+        attrs['image_role'] = fact('CONFLICT', 'conflict', evidence(row, *role_fields), 'diffusion-output')
+    else:
+        attrs['image_role'] = fact(role, 'inferred' if role != 'UNKNOWN' else 'unknown',
+                                   evidence(row, *role_fields), 'image-role')
     attrs['eligible_for_diagnostic_training'] = fact(False, 'inferred', attrs['image_role']['evidence'], 'localizer-policy') if role == 'LOCALIZER' else fact(rule_id='task-policy-unvalidated')
     attrs['eligible_for_anatomical_localization'] = fact(rule_id='task-policy-unvalidated')
     tokens = parse_multivalue(row.get('ImageType'))

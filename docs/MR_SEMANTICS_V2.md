@@ -3,6 +3,29 @@
 日期：2026-10-31。基础版本：main `062ff9e`。依据：源码路径及
 `test/test_mr_semantics.py` 的合成反例与导出集成测试。尚无真实 MR 队列准确率证据。
 
+## 2026-12-21　扩散输出识别
+
+217 原有规则与本机增强时相修复合并为 `mr-semantic-v2.3`。在 217 修改 `src/core/mr_clean.py`、`src/core/mr_semantics.py`、`mr_clean_config.json`，新增回归用例位于 `test/test_mr_semantics.py`。原始现场回放在 217 完成。离线调用只需原来的 MR 规则文件。MR_YOLO 原加载方式已通过真实工作簿回放。
+
+| 观测 | 输出与边界 |
+| --- | --- |
+| `ImageType` 有独立 `EADC` 或明确的指数 ADC 名称 | `sequenceClass` 与 `sequenceFamily` 使用 `EADC`，V2 角色是 `QUANTITATIVE_MAP`。普通 ADC 和 EADC 单独选择，不能互相替代 |
+| `ImageType` 的多个分量同时含 `TRACEW` 和 `ADC` | 使用 ADC。`ADC_UNSPECIFIED` 单独出现不构成 ADC 证据 |
+| 序列描述沿用混合的 `ep2d_diff_trace_ADC` 协议名 | 有独立 TRACEW 信号标记且无定量图标记时归到 DWI。缺少可区分的输出标记时保留未知 |
+| 有明确的 DWI 标记或扩散采集证据 | 支持缺 b 及 b=0 的信号图。原始采集的标准正 b 值可小于 50。仅有 b=0 或名称 `ep2d` 不足以确认 DWI |
+| 明确的掩膜、ROI、截屏等辅助输出 | 既有 EXCLUDED 规则继续生效。其余命中扩散辅助标记的行标为 DERIVED。时间戳式 SC 记录还要求派生且次级、单文件、非多帧、无方位及位置。`SECONDARY` 本身不排除诊断图 |
+| 两种定量图标记相冲突，或 TRACEW 与独立 ADC 描述矛盾 | `sequenceClass=UNKNOWN`，`protocolReviewReason=diffusion_output_conflict`。V2 `image_role` 为 `CONFLICT`，该项监督掩码关闭 |
+
+分类保留原始 `ImageType` 及代表帧 b 值。输出类型不能证明帧序、ADC 物理标度或图像是否可配准。MR 语义缓存更新，不改接收过滤、原始文件、像素、4D 帧顺序或业已交付的 Excel。复用时需连同版本和配置摘要确认规则。
+
+### 2026-12-21 验证依据
+
+- 乳腺研究 1,087 份有效版本工作簿，26,941 条序列。与本机修改前的同一清洗流程比较，149 条改变。126 条 EADC 中原列 ADC 123 条、DWI 3 条，另有 21 条高特异性截屏特征记录转为派生图。1 条标准 b=10 的原始采集补识别为 DWI，1 条标签矛盾留为未知。实际推理所用的 1,004 份 DWI 和普通 ADC 文件逐一复核，角色均不变。
+- 从 MR_YOLO v10 的 251,872 行技术索引筛出可能变化的协议，回到 491 份完整工作簿复算 9,047 行。127 条共用协议名的 TRACEW 有同检查、同协议的独立 ADC 输出，且存在张数比为 3 的配对。102 条 Multiva 三序列联合判定均保留。张数比只用于回查。
+- ACRIN 293 组做原始 DICOM 头部抽查，每条序列取一个实例。293 条 DWI、293 条 ADC 和 293 条 DCE 保持原分类，293 条 DWI MASK 从 DWI 转为派生图。这些数据检验代码行为，不提供临床准确率。
+- 汇总文件为乳腺研究项目 `manifests/mr_clean_diffusion_replay_20261221.json`，含配置和源码摘要。修改前后 `mr_clean.py` 的 SHA-256 前 12 位分别为 `b339d02c0768` 和 `4831da20481d`。无 Git 提交。
+- 在下载项目根目录的 `dicom_download` 环境运行 `python -m pytest -q test/test_mr_semantics.py test/test_mr_clean_exclusions.py test/test_series_filter.py`，278 项通过。在研究盘以独立短路径作为 pytest 临时根目录运行 `python -m pytest -q test/`，1,330 项通过。另有两项 CT 协议版本失败，见 [K31](KNOWN_ISSUES.md)。
+
 ## 已实现的行为
 
 保留 `process_mri_dataframe()`、`sequenceClass`、`sequenceFamily` 与标准化命名接口，
