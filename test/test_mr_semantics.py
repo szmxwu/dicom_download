@@ -838,3 +838,32 @@ def test_direct_metadata_index_uses_cpu_offload(tmp_path, monkeypatch):
         lambda _: ([], None), lambda *a, **k: 0, lambda *a: {'low_quality': 0}, client._append_mr_cleaned_sheet)
     assert result == str(out)
     assert 'attach_mr_index' in calls
+
+
+def test_dce_source_phase_order_is_independent_of_file_and_reconstruction_order(cfg):
+    rows = []
+    for phase, series in [(4,15),(1,9),(5,17),(2,13),(3,14)]:
+        evidence = {'phases':[{'acquisition_numbers':[str(phase+1)],
+                    'clock':['DT', 100+phase*60], 'grid_sha256':'same-grid'}]}
+        rows.append(row(Manufacturer='SIEMENS', SeriesDescription='t1_fl3d_tra_dynaVIEWS_spair_1+5_SUB',
+                        SeriesNumber=series,SeriesInstanceUID='1.2.3.'+str(series),
+                        dce_source_evidence=json.dumps(evidence)))
+    result=process_mri_dataframe(pd.DataFrame(rows),cfg)
+    assert result.dce_phase_index.tolist()==[4,1,5,2,3]
+    assert set(result.dce_order_status)=={'source_ordered'}
+    assert all(json.loads(v)['declared_phase_set_complete'] for v in result.dce_order_evidence)
+    assert build_v2_dataframe(result).dce_phase_index.tolist()==[4,1,5,2,3]
+    rows[0]['dce_source_evidence']=json.dumps({'phases':[{'acquisition_numbers':['5'],
+                                            'clock':['DT', 1], 'grid_sha256':'same-grid'}]})
+    conflict=process_mri_dataframe(pd.DataFrame(rows),cfg)
+    assert conflict.dce_phase_index.isna().all()
+    assert set(conflict.dce_order_status)=={'conflict'}
+
+
+def test_philips_sdyn_phase_labels_do_not_inherit_reset_dicom_temporal_id(cfg):
+    rows=[row(Manufacturer='Philips Medical Systems',SeriesDescription=f'sdyn_{i}',
+              SeriesInstanceUID=f'1.2.3.{i}',TemporalPositionIdentifier=1) for i in [7,2,3,4,5,6]]
+    result=process_mri_dataframe(pd.DataFrame(rows),cfg)
+    assert result.dce_phase_index.tolist()==[6,1,2,3,4,5]
+    assert set(result.dce_role)=={'subtraction'}
+    assert set(result.sequenceClass)=={'SUBTRACTION'}

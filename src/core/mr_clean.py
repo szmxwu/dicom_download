@@ -25,7 +25,7 @@ from time import time
 from .mr_semantics import (parse_multivalue, fat_attributes, water_fat_component,
                            contrast_attributes, is_stir_candidate, field_thresholds,
                            acquisition_time, text_value, number, v2_record, build_semantics,
-                           philips_dual_ffe_phase, RULE_VERSION)
+                           philips_dual_ffe_phase, dce_series_role, RULE_VERSION)
 # 忽略Pandas在进行apply操作时可能产生的性能警告
 warnings.simplefilter(action='ignore', category=pd.errors.PerformanceWarning)
 
@@ -581,7 +581,8 @@ def classify_sequence(row, cfg: dict):
         base_class = diffusion_output
     elif _check_keywords('FA_MAP', ['fa_map']):
         base_class = 'FA_MAP'
-    elif _check_keywords('SUBTRACTION', ['sub', 'subtract']):
+    elif (_check_keywords('SUBTRACTION', ['sub', 'subtract'])
+          or (dce_series_role(row) or {}).get('role') == 'subtraction'):
         base_class = 'SUBTRACTION'
     elif _check_keywords('MRA', ['mra', 'mrv', 'tof']):
         base_class = 'MRA'
@@ -934,6 +935,80 @@ def _update_contrast_columns(df):
     return df
 
 
+def analyze_dce_protocols(df):
+    """Preserve explicit DCE phase order separately from the generic repeat heuristic."""
+    df['dce_role'] = ''
+    df['dce_phase_index'] = pd.Series(index=df.index, dtype='Int64')
+    df['dce_order_status'] = 'unknown'
+    df['dce_order_evidence'] = ''
+    groups = {}
+    for idx, row in df.iterrows():
+        role = dce_series_role(row)
+        study = text_value(row.get('StudyInstanceUID'))
+        uid = text_value(row.get('SeriesInstanceUID'))
+        if not role or not study or not uid:
+            continue
+        df.loc[idx, 'dce_role'] = role['role']
+        try:
+            evidence = json.loads(text_value(row.get('dce_source_evidence')) or '{}')
+        except (TypeError, ValueError):
+            evidence = {}
+        phases = evidence.get('phases', [])
+        if role['role'] == 'packed_raw':
+            # Source temporal IDs are not an output NIfTI frame permutation.
+            df.loc[idx, 'dce_order_evidence'] = json.dumps(dict(protocol=role, source_phases=phases,
+                                                              output_mapping='UNVERIFIED', cross_phase_intensity='UNVERIFIED'))
+            continue
+        phase = phases[0] if len(phases) == 1 else {}
+        key = (study, text_value(row.get('FrameOfReferenceUID')), role['protocol'], role['role'])
+        groups.setdefault(key, []).append((idx, uid, role, phase, row))
+    for key, members in groups.items():
+        if len({m[1] for m in members}) != len(members):
+            continue
+        expected = members[0][2]['expected_post']
+        role_name = key[-1]
+        numbers = [number(m[4].get('SeriesNumber')) for m in members]
+        labels = [m[2]['phase'] for m in members]
+        if expected is not None:
+            # Siemens AcquisitionNumber is shared by raw and matching SUB;
+            # the scanner uses 1 for baseline and 2..N+1 for enhancements.
+            ids = [m[3].get('acquisition_numbers', []) for m in members]
+            if all(len(x) == 1 and x[0].isdigit() for x in ids):
+                labels = [int(x[0])-1 for x in ids]
+                basis = 'source_acquisition_number'
+            elif (len(members) == expected + (role_name == 'raw')
+                  and all(n is not None and float(n).is_integer() for n in numbers) and len(set(numbers)) == len(numbers)):
+                rank = {n: j + (role_name == 'subtraction') for j,n in enumerate(sorted(numbers))}
+                labels = [rank[n] for n in numbers]
+                basis = 'protocol_series_number'
+            else:
+                continue
+        else:
+            basis = 'vendor_phase_label'
+        if (any(n is None or n < (role_name == 'subtraction') for n in labels)
+                or len(set(labels)) != len(labels) or (expected is not None and max(labels) > expected)):
+            continue
+        ordered = sorted(zip(labels, members), key=lambda x: x[0])
+        clocks = [m[3].get('clock') for _, m in ordered]
+        if (all(clocks) and len({c[0] for c in clocks}) == 1
+                and any(a[1] >= b[1] for a,b in zip(clocks, clocks[1:]))):
+            # A conflicting physical acquisition clock must remain visible.
+            for _, m in ordered:
+                df.loc[m[0], 'dce_order_status'] = 'conflict'
+            continue
+        complete = (expected is not None and labels and set(labels)==set(range(int(role_name=='subtraction'),expected+1)))
+        spatial = all(m[3].get('grid_sha256') for _,m in ordered)
+        shared_grid = spatial and len({m[3]['grid_sha256'] for _,m in ordered})==1
+        for n,m in ordered:
+            idx,_,role,phase,_ = m
+            df.loc[idx, 'dce_phase_index'] = n
+            df.loc[idx, 'dce_order_status'] = 'source_ordered' if phase and basis != 'protocol_series_number' else 'protocol_ordered'
+            df.loc[idx, 'dce_order_evidence'] = json.dumps(dict(basis=basis, protocol=role,
+                observed_phase_indices=sorted(labels), declared_phase_set_complete=complete,
+                source_phase=phase, shared_source_grid=shared_grid, output_mapping='UNVERIFIED', cross_phase_intensity='UNVERIFIED'))
+    return df
+
+
 def analyze_dynamic_series(df, cfg: dict, progress_callback=None):
     """Find candidate repeated acquisitions; repetition alone says nothing about contrast.
 
@@ -945,7 +1020,7 @@ def analyze_dynamic_series(df, cfg: dict, progress_callback=None):
     df['temporal_index'] = pd.Series(index=df.index, dtype='Int64')
     df['temporal_relation_status'] = 'unknown'
     df['temporal_evidence'] = ''
-    df = _update_contrast_columns(df)
+    df = analyze_dce_protocols(_update_contrast_columns(df))
     if 'StudyInstanceUID' not in df.columns:
         return df
     excluded = set(cfg.get('dynamic', {}).get('exclude_sequence_classes', [])) | {'EXCLUDED', 'UNKNOWN'}
@@ -1117,21 +1192,27 @@ def build_v2_dataframe(cleaned_df):
     identifiers = ['StudyInstanceUID', 'SeriesInstanceUID', 'SeriesFolder', 'SampleFileName',
                    'FileName', 'sequenceClass', 'sequenceFamily', 'protocolReviewReason', 'temporal_group',
                    'temporal_index', 'temporal_relation_status', 'temporal_evidence',
+                   'dce_role', 'dce_phase_index', 'dce_order_status', 'dce_order_evidence', 'dce_source_evidence',
                    'mr_metadata_scope', 'mr_index_status', 'echo_times', 'b_values',
                    'mr_heterogeneous', 'mr_frame_index_file', 'mr_output_volume_mapping_status']
     out = cleaned_df[[c for c in identifiers if c in cleaned_df]].copy()
-    for idx, row in cleaned_df.iterrows():
+    rows = []
+    for _, row in cleaned_df.iterrows():
         record = json.loads(row['mr_semantics_v2'])
-        out.loc[idx, 'mr_metadata_scope'] = record['metadata_scope']
-        out.loc[idx, 'rule_version'] = record['schema_version']
-        out.loc[idx, 'config_digest'] = record['config_digest']
+        values = dict(mr_metadata_scope=record['metadata_scope'],
+                      rule_version=record['schema_version'], config_digest=record['config_digest'])
         for name, attr in record['attributes'].items():
             val = attr['value']
-            out.loc[idx, name] = json.dumps(val) if isinstance(val, (dict, list)) else val
-            out.loc[idx, name + '_status'] = attr['status']
-        out.loc[idx, 'attribute_evidence_json'] = json.dumps(record['attributes'], ensure_ascii=False)
-        out.loc[idx, 'supervision_mask_json'] = json.dumps(record['supervision_mask'])
-    return out
+            values[name] = json.dumps(val) if isinstance(val, (dict, list)) else val
+            values[name + '_status'] = attr['status']
+        values['attribute_evidence_json'] = json.dumps(record['attributes'], ensure_ascii=False)
+        values['supervision_mask_json'] = json.dumps(record['supervision_mask'])
+        rows.append(values)
+    # Construct mixed semantic columns together. Pandas 3 otherwise infers a
+    # string-only column from an initial UNKNOWN value and rejects later bools.
+    semantic = pd.DataFrame(rows, index=out.index, dtype=object)
+    return pd.concat([out.drop(columns=semantic.columns.intersection(out.columns)), semantic], axis=1)
+
 
 
 def generate_standardized_name(row):

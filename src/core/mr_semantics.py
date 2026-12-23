@@ -6,7 +6,7 @@ import math
 import re
 
 
-RULE_VERSION = 'mr-semantic-v2.3'
+RULE_VERSION = 'mr-semantic-v2.4'
 MISSING = {'', 'nan', 'none', 'null', 'n/a', 'unknown', '<na>'}
 
 
@@ -263,6 +263,54 @@ def contrast_attributes(row):
         state = fact('CONFLICT', 'conflict', state['evidence'] + recorded['evidence'], 'contrast-agent-state-conflict')
     return dict(contrast_agent_recorded=recorded, contrast_administration_state=state,
                 enhancement_observed=fact(rule_id='requires-image-comparison'))
+
+
+def ge_separate_phase(row):
+    """Explicit GE classic 3D phase label or subtraction formula, corroborated by temporal ID."""
+    manufacturer = text_value(row.get('Manufacturer')).upper()
+    if not manufacturer.startswith(('GE MEDICAL', 'GE HEALTHCARE')) or text_value(row.get('MRAcquisitionType')).upper() != '3D':
+        return None
+    temporal = text_value(row.get('TemporalPositionIdentifier'))
+    if not re.fullmatch(r'[1-9]\d*', temporal):
+        return None
+    phase = int(temporal)
+    name = text_value(row.get('SeriesDescription'))
+    raw = re.fullmatch(r'Ph(\d+)/(?:(?:WATER|FAT):\s*)?.*?3D\s+VIBRANT\s+Mph\+C', name, re.I)
+    image_type = parse_multivalue(row.get('ImageType'))
+    if raw and int(raw[1]) == phase and 'ORIGINAL' in image_type:
+        return phase
+    subtraction = re.fullmatch(r'\((\d+)/(\d+)/(\d+)\)-\((\d+)/(\d+)/(\d+)\)', name)
+    if (subtraction and subtraction[1] == subtraction[4] and int(subtraction[2]) - int(subtraction[5]) == phase
+            and 'SUBTRACT' in image_type and 'DERIVED' in image_type):
+        return phase
+    return None
+
+
+def dce_series_role(row):
+    """Recognize explicit vendor dynamic protocol names and distinguish raw/sub/map roles."""
+    vendor = text_value(row.get('Manufacturer')).upper()
+    name = text_value(row.get('SeriesDescription'))
+    if vendor.startswith('SIEMENS'):
+        match = re.fullmatch(r'(.*(?:dynaVIEWS|quick3d).*?1\+(\d+)(?:_[a-z0-9]+)*?)(?:_(SUB))?', name, re.I)
+        if match and not re.search(r'_(?:MIP\w*|WI|WO|PEI|TTP)(?:_|$)', name, re.I):
+            return dict(protocol=match[1].lower(), role='subtraction' if match[3] else 'raw',
+                        expected_post=int(match[2]), phase=None)
+    if vendor.startswith('PHILIPS'):
+        match = re.fullmatch(r'sdyn_(e?)(\d+)', name, re.I)
+        if match:
+            return dict(protocol='sdyn', role='raw' if match[1] else 'subtraction',
+                        phase=int(match[2])-1, expected_post=None)
+        if re.fullmatch(r'dyn_eTHRIVE(?: SENSE)?', name, re.I):
+            return dict(protocol='dyn_ethrive', role='packed_raw', phase=None, expected_post=None)
+    if vendor.startswith(('GE MEDICAL', 'GE HEALTHCARE')):
+        phase = ge_separate_phase(row)
+        if phase is not None:
+            return dict(protocol='vibrant_mph', role='subtraction' if 'SUBTRACT' in parse_multivalue(row.get('ImageType')) else 'raw',
+                        phase=phase, expected_post=None)
+        if (not re.match(r'Ph\d+/', name, re.I) and re.fullmatch(r'(?:WATER:\s*)?.*?3D\s+VIBRANT\s+Mph\+C', name, re.I)
+                and 'ORIGINAL' in parse_multivalue(row.get('ImageType'))):
+            return dict(protocol='vibrant_mph', role='raw', phase=0, expected_post=None)
+    return None
 
 
 def acquisition_time(row):

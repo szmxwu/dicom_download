@@ -15,7 +15,7 @@ from src.core.constants import (
     is_derived_series, is_new_series, is_non_image_modality,
 )
 from src.core.mr_index import _functional_value
-from src.core.mr_semantics import parse_multivalue
+from src.core.mr_semantics import ge_separate_phase, parse_multivalue
 
 _MR = {'MR', 'MRI'}
 _VOLUME = _MR | {'CT'}
@@ -203,6 +203,7 @@ class VolumeEvidence:
     series: str = ''
     declared_times: int | None = None
     time_counts: Counter = field(default_factory=Counter)
+    separate_phase_ids: set = field(default_factory=set)
     map_types: frozenset | None = None
     declared_step: float | None = None
     mosaic: bool | None = None
@@ -264,6 +265,8 @@ class VolumeEvidence:
             self.reason = 'mixed_temporal_counts'
             return
         self.declared_times = times or self.declared_times
+        if mod == 'MR':
+            self.separate_phase_ids.add(ge_separate_phase(ds) if nframes == 1 and not mosaic else None)
         if mosaic:
             # Without either count dcm2niix can turn the empty last tile
             # of a 15-slice 4x4 mosaic into a spurious sixteenth slice.
@@ -362,6 +365,16 @@ class VolumeEvidence:
         if len(counts) > 1 and '' in counts:
             return 'unverified_temporal_position'
         if self.declared_times and self.declared_times > 1:
+            # GE stores each labeled dynamic phase in its own SeriesInstanceUID,
+            # but repeats the entire acquisition's phase count on every slice.
+            # Only a single explicitly corroborated phase with one plane per
+            # physical position qualifies. The normal spatial checks still run.
+            if (not self.mosaic and len(self.separate_phase_ids) == 1
+                    and None not in self.separate_phase_ids and len(counts) == 1
+                    and str(next(iter(self.separate_phase_ids))) in counts
+                    and sum(counts.values()) == depth
+                    and 1 <= next(iter(self.separate_phase_ids)) <= self.declared_times):
+                return ''
             if (sum(counts.values()) % (depth * self.declared_times)
                     or ('' not in counts and len(counts) != self.declared_times)):
                 return 'missing_temporal_positions'

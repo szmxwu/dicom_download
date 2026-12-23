@@ -1,5 +1,9 @@
 # MR 成像语义 V2：输出契约与验证边界
 
+## 2026-12-23 DCE 源证据升级 v2.4
+
+独立GE时相资格、Siemens采集时序、Philips独立与四维动态区分和pandas 3混合语义列见 [D59](DECISIONS.md)。新增列 dce_role、dce_phase_index、dce_order_status、dce_order_evidence、dce_source_evidence 保留源信息，索引从基线0、增强1开始。此类源期相标记不等于NIfTI四维输出帧编号。
+
 日期：2026-10-31。基础版本：main `062ff9e`。依据：源码路径及
 `test/test_mr_semantics.py` 的合成反例与导出集成测试。尚无真实 MR 队列准确率证据。
 

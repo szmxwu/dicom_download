@@ -1,3 +1,7 @@
+## 2026-12-23 动态序列时相不能按交付文件名排序或盲减
+
+5次原DICOM补交实证中4次Siemens的原交付减影文件顺序全部有错，原始AcquisitionNumber/AcquisitionTime与真实体素对应后恢复5期。Philips另有7个独立sdyn_e图像，虽标签和时钟正确，但各期像素缩放不同，不能把同格点等同于灰度可比。保留同一原始dyn_eTHRIVE四维卷并按源时间位置验证真实输出帧，统一源缩放后二次减影。禁止凭图像亮度排序或将SeriesTime/ContentTime当作注射后时间。
+
 ### X27. 用协议名、ADC 子串或单个 b 值确定扩散输出（2026-12-21）
 
 [真实序列回放](MR_SEMANTICS_V2.md)中，EADC 可继承 DWI 协议及 b=800。另有 127 条 TRACEW 记录与同次检查的 ADC 共享带 ADC 的协议名。完整的 ADC 标记也能与 TRACEW 同时出现。按名称、b 值或单一 TRACEW 命中强行分类都会混入另一种输出。按 D58 解析独立标记及输出名，保留冲突。

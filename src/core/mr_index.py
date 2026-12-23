@@ -2,7 +2,7 @@
 import json
 import os
 
-from .mr_semantics import number, parse_multivalue, text_value
+from .mr_semantics import acquisition_time, dce_series_role, number, parse_multivalue, text_value
 
 
 # Explicit paths, rather than a recursive first-match search, preserve frame provenance.
@@ -26,7 +26,8 @@ FUNCTIONAL_PATHS = {
 }
 INDEX_FIELDS = tuple(dict.fromkeys((*FUNCTIONAL_PATHS, 'EchoNumbers', 'TemporalPositionIdentifier',
                                   'EchoPulseSequence', 'SteadyStatePulseSequence', 'AcquisitionDateTime', 'AcquisitionDate',
-                                  'AcquisitionTime', 'SeriesDate', 'SeriesTime', 'FrameOfReferenceUID')))
+                                  'AcquisitionTime', 'SeriesDate', 'SeriesTime', 'FrameOfReferenceUID',
+                                  'AcquisitionNumber', 'NumberOfTemporalPositions', 'ContentTime', 'ContrastBolusStartTime')))
 
 
 def _items(ds, key):
@@ -124,7 +125,8 @@ def build_mr_frame_index(paths):
                     b_values.add(b)
                 # Slice position is excluded from the volume key and retained per member.
                 attrs = {k: v for k, v in values.items() if k not in {'ImagePositionPatient', 'FrameAcquisitionDateTime',
-                         'AcquisitionDateTime', 'AcquisitionDate', 'AcquisitionTime', 'SeriesDate', 'SeriesTime', 'b_value'}}
+                         'AcquisitionDateTime', 'AcquisitionDate', 'AcquisitionTime', 'SeriesDate', 'SeriesTime',
+                         'ContentTime', 'ContrastBolusStartTime', 'b_value'}}
                 key = json.dumps([uid, attrs], sort_keys=True)
                 if key not in groups:
                     groups[key] = dict(candidate_volume_id=len(groups) + 1, attributes=attrs,
@@ -133,6 +135,7 @@ def build_mr_frame_index(paths):
                     sop_instance_uid=str(getattr(ds, 'SOPInstanceUID', '')), frame=frame + 1,
                     position=values.get('ImagePositionPatient'),
                     acquisition_datetime=values.get('FrameAcquisitionDateTime', values.get('AcquisitionDateTime')),
+                    acquisition_date=values.get('AcquisitionDate'), acquisition_time=values.get('AcquisitionTime'),
                     sources=sources))
                 frame_count += 1
         except Exception as exc:
@@ -157,8 +160,79 @@ def indexing_enabled():
     return os.environ.get('MR_FRAME_INDEX_ENABLED', '').lower() in {'1', 'true', 'yes'}
 
 
+def summarize_dce(paths):
+    """Record actual phase membership and clock consensus before source deletion.
+
+    This deliberately does not assign NIfTI frame indices or infer injection time.
+    """
+    import hashlib
+    from collections import defaultdict
+    import pydicom
+    groups = defaultdict(list)
+    seen = set()
+    series = set()
+    tags = ['SeriesInstanceUID', 'SOPInstanceUID', 'NumberOfFrames', 'ImagePositionPatient',
+            'ImageOrientationPatient', 'PixelSpacing', 'Rows', 'Columns', 'FrameOfReferenceUID',
+            'AcquisitionNumber', 'TemporalPositionIdentifier', 'NumberOfTemporalPositions',
+            'AcquisitionDateTime', 'AcquisitionDate', 'AcquisitionTime', 'SourceImageSequence',
+            'RescaleSlope', 'RescaleIntercept',
+            'SharedFunctionalGroupsSequence', 'PerFrameFunctionalGroupsSequence']
+    for path in paths:
+        ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=tags, force=True)
+        uid = text_value(ds.get('SOPInstanceUID'))
+        series.add(text_value(ds.get('SeriesInstanceUID')))
+        if not uid or uid in seen:
+            raise ValueError('missing or duplicate source instance')
+        seen.add(uid)
+        n = int(ds.get('NumberOfFrames', 1) or 1)
+        for i in range(n):
+            v, _ = frame_metadata(ds, i)
+            temporal = text_value(v.get('TemporalPositionIndex') or v.get('TemporalPositionIdentifier'))
+            acquisition = text_value(v.get('AcquisitionNumber'))
+            # AcquisitionNumber identifies Siemens separate DCE volumes.
+            key = temporal or acquisition or ''
+            clock, source = acquisition_time({k: v.get(k) for k in (
+                'AcquisitionDateTime', 'FrameAcquisitionDateTime', 'AcquisitionDate', 'AcquisitionTime')})
+            position = v.get('ImagePositionPatient')
+            refs = [text_value(r.get('ReferencedSOPInstanceUID')) for r in ds.get('SourceImageSequence', [])]
+            grid = [v.get('ImageOrientationPatient'), ds.get('PixelSpacing'), ds.get('Rows'),
+                    ds.get('Columns'), v.get('FrameOfReferenceUID')]
+            scaling = (text_value(ds.get('RescaleSlope')), text_value(ds.get('RescaleIntercept')))
+            groups[key].append((position, clock, source, grid, uid, refs, acquisition, temporal, scaling))
+    if len(series) != 1 or '' in series or not groups:
+        raise ValueError('ambiguous source series')
+    phases = []
+    for key, members in sorted(groups.items()):
+        clocks = {m[1] for m in members}
+        positions = [tuple(round(float(x), 4) for x in m[0]) for m in members if m[0] and len(m[0]) == 3]
+        grids = {json.dumps(m[3], default=str, sort_keys=True) for m in members}
+        grid_hash = None
+        if len(positions) == len(members) == len(set(positions)) and len(grids) == 1:
+            grid_hash = hashlib.sha256(json.dumps([next(iter(grids)), sorted(positions)]).encode()).hexdigest()
+        single_clock = next(iter(clocks)) if len(clocks) == 1 and None not in clocks else None
+        references = sorted({r for m in members for r in m[5] if r})
+        phases.append(dict(key=key, frames=len(members), distinct_positions=len(set(positions)),
+                           grid_sha256=grid_hash, acquisition_numbers=sorted({m[6] for m in members}),
+                           temporal_ids=sorted({m[7] for m in members}), clock=single_clock,
+                           clock_sources=sorted({m[2] for m in members}), unique_clocks=len(clocks),
+                           rescale_pairs=sorted({m[8] for m in members}),
+                           source_sop_set_sha256=hashlib.sha256(json.dumps(sorted({m[4] for m in members})).encode()).hexdigest(),
+                           referenced_sop_count=len(references),
+                           referenced_sop_set_sha256=hashlib.sha256(json.dumps(references).encode()).hexdigest() if references else None))
+    return dict(version='dce-source-v1', source_instances=len(seen), phases=phases,
+                output_mapping='UNVERIFIED', cross_phase_intensity='UNVERIFIED')
+
+
 def attach_mr_index(records, paths, series_dir):
     """Opt-in I/O, called before source deletion as well as on direct extraction."""
+    if any(dce_series_role(record) for record in records):
+        try:
+            summary = summarize_dce(paths)
+            for record in records:
+                record['dce_source_evidence'] = json.dumps(summary, ensure_ascii=False, allow_nan=False)
+        except (OSError, ValueError, TypeError, AttributeError):
+            for record in records:
+                record['dce_source_evidence'] = json.dumps(dict(version='dce-source-v1', status='unverified'))
     if not indexing_enabled():
         return
     index = build_mr_frame_index(paths)

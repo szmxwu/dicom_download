@@ -699,3 +699,17 @@ def test_no_scipy_does_not_silently_disable_mask_detection(monkeypatch):
     data = np.resize([4095]*84 + [100]*13 + [200, 300, 400], 10000).reshape(20, 25, 20)
     assert qc.QualityReasons.COMPLEXITY_LOW in qc.assess_image_quality_from_array(
         data, 'MR', image_type='TTP').reasons
+
+
+def test_ge_split_dynamic_phase_retains_declared_total_without_accepting_partial_repeats():
+    def phase(index, **changes):
+        return mr(index, **dict(dict(Manufacturer='GE MEDICAL SYSTEMS', MRAcquisitionType='3D',
+            SeriesDescription='Ph3/Ax 3D VIBRANT Mph+C', TemporalPositionIdentifier=3,
+            NumberOfTemporalPositions=7, SpacingBetweenSlices=1), **changes))
+    assert not check(phase(i) for i in range(8))
+    assert not check(phase(i, SeriesDescription='(123/703/1)-(123/700/1)',
+                           ImageType=['DERIVED','SECONDARY','SUBTRACT']) for i in range(8))
+    assert check(phase(i, SeriesDescription='Ph4/Ax 3D VIBRANT Mph+C') for i in range(8)) == 'missing_temporal_positions'
+    assert check(phase(i, Manufacturer='SIEMENS') for i in range(8)) == 'missing_temporal_positions'
+    assert check(phase(i) for i in [0,1,3,4,5]) == 'nonuniform_spacing'
+    assert check(phase(i) for i in list(range(8))*2) == 'missing_temporal_positions'

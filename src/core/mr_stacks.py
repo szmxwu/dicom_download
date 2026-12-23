@@ -248,6 +248,7 @@ def native_mismatch(paths, outputs, *, research=False):
                    'AcquisitionNumber', 'InstanceNumber', 'EchoNumbers', 'DiffusionGradientOrientation',
                    'FrameOfReferenceUID', 'PixelSpacing', 'PhotometricInterpretation', 'SamplesPerPixel',
                    'SeriesDescription', 'SeriesInstanceUID', 'NumberOfTemporalPositions', 'SpacingBetweenSlices',
+                   'Manufacturer', 'MRAcquisitionType',
                    *((group, 0x3000) for group in range(0x6000, 0x6020, 2))]
     # Discard the CSA, overlay and Enhanced functional groups after each
     # object. A long perfusion run must not keep thousands of headers.

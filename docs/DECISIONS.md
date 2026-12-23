@@ -1,3 +1,9 @@
+## D59 · 独立动态期相的空间卷资格与源时序证据（2026-12-23）
+
+真实乳腺 MR 回放表明 GE VIBRANT Mph+C 的 PhN 和厂商减影公式系列，在每个独立 SeriesInstanceUID 中保留整次采集的 NumberOfTemporalPositions。只在厂商、3D、明确期相标签/公式、TemporalPositionIdentifier 与每层一致的单期标记齐全，且实际层位无重复时接受独立空间卷。原有方向、矩阵、层距、SOP、完整性等核验继续执行。73 个已恢复的真实空间卷通过新筛查及原输出体素数量核验。缓存指纹同步升版。
+
+Siemens dynaVIEWS/quick3d 1+N 的完整减影组优先使用逐实例 AcquisitionNumber 和 AcquisitionTime，看到真实时钟与标签冲突保留待核。仅在声明组完整且系列号唯一时允许编号顺序。Philips sdyn_eN、sdyn_N 与 dyn_eTHRIVE 的来源和期相独立登记，源 temporal ID 不等于 NIfTI frame index。实际 sdyn_N 的 ImageType 可为 ORIGINAL，仍按明确厂商减影命名分类。新源证据包括源帧数、层位摘要、唯一时钟、采集与时间标记、缩放对和引用实例集合摘要；输出位次及跨期灰度可比性仍须独立确认。MR 语义版本 v2.4、研究空间筛查指纹更新。详情见 [本项目真实回放](../../breast_cancer/manifests/inbox_dicom_evidence_20261223.json)。
+
 ## D58 · 区分 DWI 信号、普通 ADC 和指数 ADC（2026-12-21）
 
 同一采集可输出三类图，协议名和代表层 b 值可相同。用 `ImageType` 的独立多值项区分，明确的定量图标记优先于共享的 `TRACEW` 等采集标记。沿用协议名的图像仍需看具体输出。相冲突的定量图标记保留待核原因。证据见 [MR 语义和回放](MR_SEMANTICS_V2.md)及 `test/test_mr_semantics.py`。

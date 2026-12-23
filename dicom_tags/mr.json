@@ -69,5 +69,13 @@
   "SpectrallySelectedSuppression",
   "InversionRecovery",
   "ComplexImageComponent",
-  "ContrastBolusAgentAdministered"
+  "ContrastBolusAgentAdministered",
+  "AcquisitionNumber",
+  "TemporalPositionIdentifier",
+  "NumberOfTemporalPositions",
+  "ContentDate",
+  "ContentTime",
+  "ContrastBolusStartTime",
+  "RescaleSlope",
+  "RescaleIntercept"
 ]
