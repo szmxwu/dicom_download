@@ -719,7 +719,7 @@ def web(pacs, tmp_path, monkeypatch):
         copy_from_cache=cache.copy_from_cache, save_to_cache=cache.save_to_cache,
         run_cpu_bound=unified.run_cpu_bound, _record_task_completion=noop, check_and_cleanup_results=noop,
         create_result_zip=packaging.create_result_zip, create_batch_zip=packaging.create_batch_zip,
-        apply_renames=packaging.apply_renames,
+        apply_renames=packaging.apply_renames, retrieval_counts=unified.retrieval_counts,
     )
     source = Path(__file__).resolve().parents[1] / 'src/web/app.py'
     handlers = [node for node in ast.parse(source.read_text(encoding='utf-8')).body
@@ -838,10 +838,44 @@ def test_web_all_series_retrieval_failed_remains_an_error(web, pacs, tmp_path):
         yield status(0xCC00)
 
     pacs.behavior = fail_all
-    task = web('SYNTHETIC')
+    task = web('SYNTHETIC', allow_partial_retrieval=True)
     assert task.status == 'failed'
     assert task.retrieval_notice == {'verified': 0, 'total': 2}
     assert task.log_levels[f'Process failed: {task.error}'] == 'error'
+    assert not list(tmp_path.rglob('*.zip'))
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_web_partial_download_contains_only_verified_series(web, pacs, tmp_path, batch):
+    import json
+    import zipfile
+    pacs.failed.add('BAD')
+    task = web(['BAD', 'GOOD'] if batch else 'BAD', allow_partial_retrieval=True)
+    assert task.status == 'completed', task.error
+    with zipfile.ZipFile(task.result['result_zip']) as archive:
+        assert archive.testzip() is None
+        if batch:
+            assert task.result['total_partial'] == 1
+            study = task.result['batch_results'][0]
+            assert study['retrieval_notice'] == {'verified': 1, 'total': 2, 'has_zip': True}
+            names = [n for n in archive.namelist() if n.startswith('BAD/')]
+        else:
+            assert task.retrieval_notice == {'verified': 1, 'total': 2, 'has_zip': True}
+            names = archive.namelist()
+        image, = [n for n in names if n.endswith('.nii.gz')]
+        assert image.endswith('001_Test/image.nii.gz')
+        warning, = [n for n in names if n.endswith('retrieval-warning.json')]
+        assert json.loads(archive.read(warning)) == {
+            'complete': False, 'verified': 1, 'total': 2, 'omitted_series_positions': [2]}
+        assert not any(n.endswith('.dcm') for n in names)
+    second = web('BAD', key='strict')
+    assert second.status == 'failed' and task.result['result_zip']
+
+
+def test_web_research_cannot_opt_into_partial_retrieval(web, pacs, tmp_path):
+    pacs.failed.add('BAD')
+    task = web('BAD', allow_partial_retrieval=True, research_volumes=True)
+    assert task.status == 'failed'
     assert not list(tmp_path.rglob('*.zip'))
 
 

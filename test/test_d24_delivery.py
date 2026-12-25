@@ -260,6 +260,7 @@ def load_web_handler(name, namespace):
 def test_real_web_task_delivers_or_fails(workflow, mode, outcome, tmp_path):
     import os
     from types import MethodType
+    from src.utils.packaging import retrieval_counts
     workflow.configure('nifti', 'exception', all_failed=(outcome == 'all_failed'))
     client = workflow.client
     client.check_status = lambda **k: True
@@ -294,7 +295,8 @@ def test_real_web_task_delivers_or_fails(workflow, mode, outcome, tmp_path):
         _detach_task_log_handler=noop, _parse_derived_keywords=lambda options: None,
         get_cache_dir=lambda *a: str(tmp_path / 'unused-cache'), cache_exists=lambda *a: False,
         save_to_cache=noop, run_cpu_bound=lambda fn, *a, **k: fn(*a, **k),
-        create_result_zip=package, _record_task_completion=noop, check_and_cleanup_results=noop)
+        create_result_zip=package, _record_task_completion=noop, check_and_cleanup_results=noop,
+        retrieval_counts=retrieval_counts)
     load_web_handler('_retrieval_notice', namespace)
     handler = load_web_handler('process_upload_task' if mode == 'upload' else 'process_single_task', namespace)
     handler(task)

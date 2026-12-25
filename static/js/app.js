@@ -240,6 +240,8 @@ class DICOMProcessor {
                 'retrieval_all_failed': 'Retrieval failed',
                 'retrieval_incomplete_detail': 'Some planned series could not be retrieved. No ZIP is available for this study.',
                 'retrieval_all_failed_detail': 'None of the planned series could be verified.',
+                'retrieval_partial_zip': 'The ZIP contains the available series. Failed series were omitted.',
+                'batch_partial_studies': 'Studies included with missing series',
                 'status_cancelled': 'Cancelled',
                 'status_unknown': 'Unknown Status',
                 'task_completed_message': 'Processing completed!',
@@ -430,6 +432,8 @@ class DICOMProcessor {
                 'retrieval_all_failed': '取图失败',
                 'retrieval_incomplete_detail': '部分计划序列未能取回，此检查无法下载 ZIP。',
                 'retrieval_all_failed_detail': '所有计划序列均未通过取图校验。',
+                'retrieval_partial_zip': 'ZIP 中包含可交付的序列，取图失败的序列已跳过。',
+                'batch_partial_studies': '批量 ZIP 中含取图缺项的检查',
                 'status_cancelled': '已取消',
                 'status_unknown': '未知状态',
                 'task_completed_message': '处理完成！',
@@ -791,6 +795,7 @@ class DICOMProcessor {
             const durationText = task.duration ? `${Math.round(task.duration)}s` : '-';
             const taskTypeLabel = this.getTaskTypeLabel(task.task_type);
             const summary = task.summary ? this.escapeHtml(task.summary) : '-';
+            const badge = this.retrievalBadge(task.retrieval_notice);
 
             const downloadButtons = [];
             if (task.has_excel) {
@@ -810,7 +815,7 @@ class DICOMProcessor {
             row.innerHTML = `
                 <td><code>${this.escapeHtml(task.task_id)}</code></td>
                 <td>${taskTypeLabel}</td>
-                <td>${summary}</td>
+                <td>${summary}${badge ? ` <span class="badge bg-${badge.color}">${this.escapeHtml(badge.label)}</span>` : ''}</td>
                 <td>${this.escapeHtml(endTimeText)}</td>
                 <td>${durationText}</td>
                 <td>${downloadButtons.join(' ') || '-'}</td>
@@ -1121,6 +1126,7 @@ class DICOMProcessor {
             auto_metadata: true,
             keep_zip: true,
             keep_extracted: false,
+            allow_partial_retrieval: true,
             output_format: document.querySelector('input[name="outputFormat"]:checked')?.value || 'nifti',
             rename_mr_series: document.getElementById(renameCheckboxId)?.checked || false
         };
@@ -1488,7 +1494,7 @@ class DICOMProcessor {
 
         // 如果任务完成
         if (data.status === 'completed') {
-            this.handleTaskCompleted();
+            this.handleTaskCompleted(data.retrieval_notice);
         } else if (data.status === 'failed' || data.status === 'cancelled') {
             this.handleTaskFailed(data.status, data.retrieval_notice);
         }
@@ -1569,7 +1575,7 @@ class DICOMProcessor {
         return {
             label: `${partial ? t.retrieval_partial : t.retrieval_all_failed} (${verified}/${total})`,
             color: partial ? 'warning text-dark' : 'danger',
-            detail: partial ? t.retrieval_incomplete_detail : t.retrieval_all_failed_detail,
+            detail: partial ? (notice.has_zip ? t.retrieval_partial_zip : t.retrieval_incomplete_detail) : t.retrieval_all_failed_detail,
             partial
         };
     }
@@ -1587,10 +1593,12 @@ class DICOMProcessor {
                 statusText = t.status_running;
                 statusClass = 'bg-primary';
                 break;
-            case 'completed':
-                statusText = t.status_completed;
-                statusClass = 'bg-success';
+            case 'completed': {
+                const badge = this.retrievalBadge(retrievalNotice, t);
+                statusText = badge?.label || t.status_completed;
+                statusClass = `bg-${badge?.color || 'success'}`;
                 break;
+            }
             case 'failed': {
                 const badge = this.retrievalBadge(retrievalNotice, t);
                 statusText = badge?.label || t.status_failed;
@@ -1678,13 +1686,13 @@ class DICOMProcessor {
     }
 
     // 处理任务完成
-    async handleTaskCompleted() {
+    async handleTaskCompleted(retrievalNotice) {
         if (this.isHandlingTaskCompletion) {
             return;
         }
 
         this.isHandlingTaskCompletion = true;
-        this.showSuccess(this.translations[this.currentLang]['task_completed_message']);
+        if (!retrievalNotice?.has_zip) this.showSuccess(this.translations[this.currentLang]['task_completed_message']);
         
         // 隐藏取消按钮
         this.hideCancelButton();
@@ -1695,7 +1703,7 @@ class DICOMProcessor {
             const data = await response.json();
             
             if (response.ok && data.result) {
-                this.showResultCard(data.result);
+                this.showResultCard(data.result, data.retrieval_notice);
             }
         } catch (error) {
             console.error('获取任务结果失败:', error);
@@ -1738,15 +1746,19 @@ class DICOMProcessor {
     showRetrievalWarning(badge) {
         const resultCard = document.getElementById('resultCard');
         const resultContent = document.getElementById('resultContent');
-        resultContent.innerHTML = `<div class="alert alert-warning mb-0" role="alert">
-            <strong>${this.escapeHtml(badge.label)}</strong>
-            <div>${this.escapeHtml(badge.detail)}</div>
-        </div>`;
+        resultContent.innerHTML = this.retrievalWarningHtml(badge);
         resultCard.style.display = 'block';
     }
 
+    retrievalWarningHtml(badge) {
+        return `<div class="alert alert-warning" role="alert">
+            <strong>${this.escapeHtml(badge.label)}</strong>
+            <div>${this.escapeHtml(badge.detail)}</div>
+        </div>`;
+    }
+
     // 显示结果卡片
-    showResultCard(result) {
+    showResultCard(result, retrievalNotice) {
         const resultCard = document.getElementById('resultCard');
         const resultContent = document.getElementById('resultContent');
 
@@ -1764,7 +1776,8 @@ class DICOMProcessor {
             html = this.renderUploadResult(safeResult);
         }
         
-        resultContent.innerHTML = html;
+        const badge = this.retrievalBadge(retrievalNotice);
+        resultContent.innerHTML = (badge?.partial ? this.retrievalWarningHtml(badge) : '') + html;
         resultCard.style.display = 'block';
         resultCard.classList.add('fade-in');
         
@@ -1787,6 +1800,7 @@ class DICOMProcessor {
             result_zip: Boolean(result && result.result_zip),
             total_processed: Number((result && result.total_processed) || 0),
             total_failed: Number((result && result.total_failed) || 0),
+            total_partial: Number(result?.total_partial || 0),
             series_count: Number((result && result.series_count) || 0),
             total_series: Number((result && result.total_series) || 0),
             total_images: Number((result && result.total_images) || 0),
@@ -2012,20 +2026,21 @@ class DICOMProcessor {
                 </div>
 
                 <!-- 失败列表 -->
-                ${result.total_failed > 0 && result.batch_results && result.batch_results.length > 0 ? `
+                ${(result.total_failed > 0 || result.total_partial > 0) && result.batch_results.length > 0 ? `
                 <div class="mt-4">
-                    <h6 class="text-danger mb-2"><i class="fas fa-list"></i> 失败明细</h6>
+                    <h6 class="mb-2"><i class="fas fa-list"></i> 取图明细</h6>
+                    ${result.total_partial > 0 ? `<div class="alert alert-warning">${this.translations[this.currentLang].batch_partial_studies} (${result.total_partial})</div>` : ''}
                     <div class="table-responsive">
                         <table class="table table-sm table-bordered">
                             <thead class="table-light">
-                                <tr><th>AccessionNumber</th><th>失败原因</th></tr>
+                                <tr><th>AccessionNumber</th><th>取图状态</th></tr>
                             </thead>
                             <tbody>
-                                ${result.batch_results.filter(r => !r.success && r.error).map(r => `
+                                ${result.batch_results.filter(r => r.retrieval_badge || (!r.success && r.error)).map(r => `
                                     <tr>
                                         <td><code>${this.escapeHtml(r.accession_number)}</code></td>
                                         <td>${r.retrieval_badge ? `<span class="badge bg-${r.retrieval_badge.color}">${this.escapeHtml(r.retrieval_badge.label)}</span> ` : ''}
-                                            <span class="${r.retrieval_badge?.partial ? 'text-body' : 'text-danger'}">${this.escapeHtml(r.error)}</span></td>
+                                            <span class="${r.retrieval_badge?.partial ? 'text-body' : 'text-danger'}">${this.escapeHtml(r.error || r.retrieval_badge?.detail || '')}</span></td>
                                     </tr>
                                 `).join('')}
                             </tbody>
@@ -2470,7 +2485,7 @@ class DICOMProcessor {
             const accLabel = task.accession_number || task.task_id.substring(0, 8);
             // 失败状态显示简短原因，其他显示状态文本
             let statusHtml = '';
-            const badge = task.status === 'failed' ? this.retrievalBadge(task.retrieval_notice, t) : null;
+            const badge = this.retrievalBadge(task.retrieval_notice, t);
             if (badge) {
                 statusHtml = `<span class="badge bg-${badge.color}" title="${this.escapeHtml(badge.detail)}">${this.escapeHtml(badge.label)}</span>`;
             } else if (task.status === 'failed' && task.error_summary) {

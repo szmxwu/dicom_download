@@ -32,9 +32,10 @@ def test_linux_monitor_cpu_times_do_not_double_count_guest():
 
 
 def test_retrieval_badge_requires_a_finished_plan_with_accounted_failures():
-    notice = load_app_function('_retrieval_notice', {})
+    from src.utils.packaging import retrieval_counts
+    notice = load_app_function('_retrieval_notice', {'retrieval_counts': retrieval_counts})
     result = {'success': False, 'error': 'PACS retrieval incomplete (7/9 verified, 0 unattempted): C-MOVE 0xCC00',
-              'retrieval': {'total_series': 9, 'completed_series': 7, 'unattempted_series': 0},
+              'retrieval': {'total_series': 9, 'completed_series': 7, 'failed_series': 2, 'unattempted_series': 0},
               'retrieval_errors': [{'position': 1}, {'position': 4}]}
     assert notice(result) == {'verified': 7, 'total': 9}
     result['retrieval']['unattempted_series'] = 1

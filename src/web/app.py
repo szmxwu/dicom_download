@@ -92,7 +92,7 @@ import secrets
 
 # 导入我们的DICOM处理客户端
 from src.client.unified import DICOMDownloadClient
-from src.utils.packaging import apply_renames, create_batch_zip, create_result_zip
+from src.utils.packaging import apply_renames, create_batch_zip, create_result_zip, retrieval_counts
 # monkey_patch 已完成（见文件头部），此处导入 offload 是安全的。
 # create_result_zip/save_to_cache 涉及 GB 级磁盘读写，在 contended HDD 上的
 # 阻塞式 read/write 会把整个 eventlet hub 冻住（页面"卡死"），必须经 tpool 卸载。
@@ -866,23 +866,13 @@ enforce_cache_limit(os.path.join(app.config['RESULT_FOLDER'], CACHE_DIR_NAME))
 
 def _retrieval_notice(result):
     """Describe verified series for a finished retrieval plan."""
-    if (not isinstance(result, dict) or result.get('success')
-            or not str(result.get('error', '')).startswith('PACS retrieval incomplete (')):
+    if not isinstance(result, dict) or (not result.get('success')
+            and not str(result.get('error', '')).startswith('PACS retrieval incomplete (')):
         return None
-    stats = result.get('retrieval')
-    errors = result.get('retrieval_errors')
-    if not isinstance(stats, dict) or not isinstance(errors, list):
-        return None
-    total = stats.get('total_series')
-    verified = stats.get('completed_series')
-    if (type(total) is not int or type(verified) is not int or not 0 <= verified < total
-            or stats.get('unattempted_series') != 0 or len(errors) != total - verified):
-        return None
-    positions = {item.get('position') for item in errors if isinstance(item, dict)
-                 and type(item.get('position')) is int and 1 <= item['position'] <= total}
-    if len(positions) != len(errors):
-        return None
-    return {'verified': verified, 'total': total}
+    notice = retrieval_counts(result.get('retrieval'), result.get('retrieval_errors'))
+    if notice and result.get('result_zip'):
+        notice['has_zip'] = True
+    return notice
 
 
 class ProcessingTask:
@@ -966,7 +956,7 @@ class ProcessingTask:
                 'status': self.status,
                 'progress': self.progress,
                 'current_step': self.current_step,
-                'retrieval_notice': _retrieval_notice(self.result) if self.status == 'failed' else None,
+                'retrieval_notice': _retrieval_notice(self.result) if self.status in ('completed', 'failed') else None,
                 'logs': self.logs[-100:],  # 发送最新100条日志，确保前端能看到完整历史
                 'logs_total': len(self.logs)  # 全量条数，供前端做窗口对齐的增量渲染
             })
@@ -1150,6 +1140,9 @@ def _find_reusable_single_task(accession_number, options, *, capture_identity=No
             continue
         params = task.parameters or {}
         if params.get('accession_number') != accession_number:
+            continue
+        if (options.get('allow_partial_retrieval') is True) != (
+                (params.get('options') or {}).get('allow_partial_retrieval') is True):
             continue
         task_cache_dir = get_cache_dir(
             app.config['RESULT_FOLDER'], accession_number, params.get('options') or {}
@@ -1353,7 +1346,7 @@ def get_task_status(task_id):
         'logs_total': len(task.logs),
         'result': task.result,
         'error': task.error,
-        'retrieval_notice': _retrieval_notice(task.result) if task.status == 'failed' else None,
+        'retrieval_notice': _retrieval_notice(task.result) if task.status in ('completed', 'failed') else None,
         # 实际处理时长（不含排队等待）；排队中为 null
         'duration': task.get_duration(),
         'queue_wait': task.get_queue_wait()
@@ -1414,6 +1407,7 @@ def _serialize_task_history(task: 'ProcessingTask') -> dict:
         'task_id': task.task_id,
         'task_type': task.task_type,
         'status': task.status,
+        'retrieval_notice': _retrieval_notice(result),
         'summary': summary,
         'start_time': task.start_time if task.start_time is not None else task.created_at,
         'end_time': task.end_time,
@@ -1890,7 +1884,7 @@ def get_system_monitoring():
                     'status': task.status,
                     'accession_number': accession_number,
                     'error_summary': error_summary,
-                    'retrieval_notice': _retrieval_notice(task.result) if task.status == 'failed' else None,
+                    'retrieval_notice': _retrieval_notice(task.result) if task.status in ('completed', 'failed') else None,
                     'end_time': task.end_time,
                     # 实际处理时长，不含排队等待；排队中就被取消/失败的为 None
                     'elapsed_seconds': round(task.get_duration(), 1) if task.get_duration() is not None else None
@@ -2300,11 +2294,13 @@ def process_single_task(task):
                 modality_filter=modality_filter,
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
-                derived_keywords=derived_keywords, series_metadata=series_metadata
+                derived_keywords=derived_keywords, series_metadata=series_metadata,
+                **({'allow_partial_retrieval': True} if options.get('allow_partial_retrieval') is True else {}),
             )
             
             task.check_cancellation('after_retrieval')
             if results and results.get('success'):
+                notice = _retrieval_notice(results)
                 task.update_status('running', 90, 'Generating results')
                 task.add_log('Process successful, generating results...')
 
@@ -2347,7 +2343,8 @@ def process_single_task(task):
                         include_subdirs=results['series_info'],
                         retrieval=results.get('retrieval'),
                         output_format=options.get('output_format', 'nifti'),
-                        conversion_errors=results.get('conversion_errors')
+                        conversion_errors=results.get('conversion_errors'),
+                        partial_errors=results.get('retrieval_errors') if notice else None,
                     )
                     results['result_zip'] = zip_path
                     task.add_log(f'Result ZIP created: {zip_path}')
@@ -2359,7 +2356,9 @@ def process_single_task(task):
 
                 # --- 保存到磁盘缓存 ---
                 try:
-                    if results.get('retrieval', {}).get('index_excluded_instances'):
+                    if notice:
+                        task.add_log(f"Complete ({notice['verified']}/{notice['total']}). ZIP contains verified results.", 'warning')
+                    elif results.get('retrieval', {}).get('index_excluded_instances'):
                         task.add_log('IMAGE policy exclusions verified by query. Disk cache skipped.', 'warning')
                     elif (results.get('retrieval') and results.get('excel_file')
                             and not results.get('conversion_errors') and run_cpu_bound(
@@ -2373,7 +2372,8 @@ def process_single_task(task):
 
                 task.result = results
                 task.update_status('completed', 100, 'Completed')
-                task.add_log('✅ Process completed successfully!', 'success')
+                if not notice:
+                    task.add_log('✅ Process completed successfully!', 'success')
                 task.end_time = time.time()
                 _record_task_completion(task)
                 
@@ -2568,7 +2568,8 @@ def process_batch_task(task):
                     modality_filter=modality_filter,
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
-                    derived_keywords=derived_keywords, series_metadata=series_metadata
+                    derived_keywords=derived_keywords, series_metadata=series_metadata,
+                    **({'allow_partial_retrieval': True} if options.get('allow_partial_retrieval') is True else {}),
                 )
 
                 if not result or not result.get('success'):
@@ -2584,6 +2585,7 @@ def process_batch_task(task):
                     continue
 
                 # --- MR 序列重命名 ---
+                notice = _retrieval_notice(result)
                 if options.get('rename_mr_series') and result and result.get('organized_dir') and result.get('excel_file'):
                     try:
                         rename_map = task_client.rename_mr_series_folders(
@@ -2600,12 +2602,16 @@ def process_batch_task(task):
                     extra_files=[result.get('excel_file')],
                     include_subdirs=result['series_info'], retrieval=result.get('retrieval'),
                     output_format=options.get('output_format', 'nifti'),
-                    conversion_errors=result.get('conversion_errors'))
+                    conversion_errors=result.get('conversion_errors'),
+                    partial_errors=result.get('retrieval_errors') if notice else None)
+                if notice:
+                    result['retrieval_notice'] = _retrieval_notice(result)
+                    task.add_log(f"{accno}: Complete ({notice['verified']}/{notice['total']})", 'warning')
                 if result.get('conversion_errors'):
                     task.add_log(f"{accno}: {len(result['conversion_errors'])} series failed conversion", 'warning')
-                elif result.get('retrieval', {}).get('index_excluded_instances'):
+                elif not notice and result.get('retrieval', {}).get('index_excluded_instances'):
                     task.add_log('IMAGE policy exclusions verified by query. Disk cache skipped.', 'warning')
-                elif result.get('retrieval') and result.get('excel_file'):
+                elif not notice and result.get('retrieval') and result.get('excel_file'):
                     try:
                         run_cpu_bound(save_to_cache, result['organized_dir'], cache_dir,
                                       zip_path=result['result_zip'], excel_path=result.get('excel_file'),
@@ -2698,6 +2704,7 @@ def process_batch_task(task):
             'result_zip': zip_path,
             'total_processed': total_processed,
             'total_failed': total_failed,
+            'total_partial': sum(bool(r.get('success') and r.get('retrieval_notice')) for r in results),
             'total_studies': len(accession_numbers),
             'total_series': total_series,
             'total_images': total_images,

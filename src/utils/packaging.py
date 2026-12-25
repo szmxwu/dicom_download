@@ -5,6 +5,7 @@
 提供将处理结果打包为 ZIP 文件的功能。
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -57,11 +58,27 @@ def _atomic_zip(path, *, validate=None):
             os.remove(pending)
 
 
-def _validate_study(archive, allowed, summary, output_format, dropped):
+def retrieval_counts(stats, errors):
+    """Return verified and planned counts for a finished, incomplete plan."""
+    if not isinstance(stats, dict) or not isinstance(errors, list):
+        return None
+    total, verified = stats.get('total_series'), stats.get('completed_series')
+    if (type(total) is not int or type(verified) is not int or not 0 <= verified < total
+            or stats.get('unattempted_series') != 0 or stats.get('failed_series') != total - verified
+            or len(errors) != total - verified):
+        return None
+    positions = {item.get('position') for item in errors if isinstance(item, dict)
+                 and type(item.get('position')) is int and 1 <= item['position'] <= total}
+    return {'verified': verified, 'total': total} if len(positions) == len(errors) else None
+
+
+def _validate_study(archive, allowed, summary, output_format, dropped, partial_errors):
     """Each planned, eligible and successfully converted series must have content."""
-    if (summary['total_series'] != summary['completed_series'] or summary['failed_series']
-            or summary['unattempted_series'] or not allowed
-            or len(allowed) != summary['total_series'] - summary['filtered_series']):
+    partial = retrieval_counts(summary, partial_errors)
+    complete = (summary['total_series'] == summary['completed_series']
+                and not summary['failed_series'] and not summary['unattempted_series'])
+    if (not (complete or partial) or not allowed
+            or len(allowed) != summary['completed_series'] - summary['filtered_series']):
         raise ValueError('Incomplete retrieval before packaging')
     suffixes = {'nifti': ('.nii', '.nii.gz'), 'npz': ('.npz',), 'dicom': ('.dcm',)}[output_format]
     present = set()
@@ -75,6 +92,11 @@ def _validate_study(archive, allowed, summary, output_format, dropped):
             raise ValueError('Intermediate NIfTI in NPZ study')
     if not present or present != allowed.difference(dropped):
         raise ValueError('Missing or unexpected series output before packaging')
+    if partial:
+        archive.writestr('retrieval-warning.json', json.dumps({
+            'complete': False, **partial,
+            'omitted_series_positions': sorted(item['position'] for item in partial_errors),
+        }, indent=2))
 
 
 def create_result_zip(
@@ -83,7 +105,7 @@ def create_result_zip(
     result_dir: str,
     extra_files: Optional[Iterable[str]] = None,
     include_subdirs: Optional[Iterable[str]] = None,
-    *, retrieval=None, output_format='nifti', conversion_errors=None,
+    *, retrieval=None, output_format='nifti', conversion_errors=None, partial_errors=None,
 ) -> str:
     """
     创建结果 ZIP 压缩包
@@ -174,7 +196,7 @@ def create_result_zip(
                 zipf.write(extra_path, arc_name)
 
         if retrieval is not None:
-            _validate_study(zipf, allowed, retrieval, output_format, conversion_errors or {})
+            _validate_study(zipf, allowed, retrieval, output_format, conversion_errors or {}, partial_errors)
     return zip_path
 
 

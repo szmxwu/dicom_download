@@ -29,6 +29,7 @@ from src.client.retrieval import (
     Received, RepairableMoveError, RetrievalError, StoreReceiver, find_matches,
     instance_index, move_identifier, patient_key, repair_plan, uid as checked_uid,
 )
+from src.utils.packaging import retrieval_counts
 from src.core.constants import is_overlay_output, get_derived_keywords, is_derived_series, is_non_image_modality
 from src.core.metadata import extract_dicom_metadata as extract_dicom_metadata_impl
 from src.core.mr_index import representative_metadata, attach_mr_index
@@ -887,8 +888,9 @@ class DICOMDownloadClient:
 
     def download_study(self, accession_number, output_dir=".", custom_folder_name=None,
                        on_series_downloaded=None, modality_filter=None, min_series_files=None,
-                       exclude_derived=True, derived_keywords=None, series_metadata=None):
-        """Return a directory only after every planned series has been reconciled."""
+                       exclude_derived=True, derived_keywords=None, series_metadata=None, *,
+                       allow_partial_retrieval=False):
+        """Return verified series after the plan has finished."""
         self.download_stats = stats = DownloadStats()
         self._retrieval_error = None
         self._retrieved_folders = {}
@@ -1030,14 +1032,23 @@ class DICOMDownloadClient:
         stats.unattempted_series = stats.total_series - attempted
         stats.failed_series = stats.total_series - stats.completed_series
         if stats.failed_series or self._retrieval_error:
+            allow_partial = (allow_partial_retrieval and not self._retrieval_error
+                             and not receiver.disk_full and self._retrieved_folders
+                             and not getattr(self, 'research_volumes', False)
+                             and not getattr(self, 'research_ct_capture', None)
+                             and not (cancel and cancel())
+                             and retrieval_counts(stats.get_summary(), stats.errors))
             detail = self._retrieval_error or stats.errors[0]['error']
             self._retrieval_error = (f'PACS retrieval incomplete ({stats.completed_series}/{stats.total_series} '
                                      f'verified, {stats.unattempted_series} unattempted): {detail}')
-            logger.error('%s. Stats: %s', self._retrieval_error, stats.get_summary())
+            logger.log(logging.WARNING if allow_partial else logging.ERROR, '%s. Stats: %s',
+                       self._retrieval_error, stats.get_summary())
             with open(os.path.join(output_path, '.failed_series.json'), 'w', encoding='utf-8') as handle:
                 json.dump(dict(stats.get_summary(), failures=stats.errors), handle, indent=2)
-            return None
-        logger.info('Download complete! Stats: %s', stats.get_summary())
+            if not allow_partial:
+                return None
+        else:
+            logger.info('Download complete! Stats: %s', stats.get_summary())
         logger.info('Files saved to: %s', output_path)
         if not self._retrieved_folders:
             self._retrieval_error = 'No eligible files after receive filters'
@@ -1982,7 +1993,8 @@ class DICOMDownloadClient:
                                 auto_extract=True, auto_organize=True, auto_metadata=True,
                                 keep_zip=True, keep_extracted=False, output_format='nifti',
                                 parallel_pipeline=True, modality_filter=None, min_series_files=None,
-                                exclude_derived=True, derived_keywords=None, series_metadata=None):
+                                exclude_derived=True, derived_keywords=None, series_metadata=None, *,
+                                allow_partial_retrieval=False):
         """完整的工作流程：下载 -> 整理 -> 转换 -> 提取元数据
 
         Args:
@@ -2073,7 +2085,8 @@ class DICOMDownloadClient:
                     modality_filter=modality_filter,
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
-                    derived_keywords=derived_keywords, series_metadata=series_metadata
+                    derived_keywords=derived_keywords, series_metadata=series_metadata,
+                    **({'allow_partial_retrieval': True} if allow_partial_retrieval else {}),
                 )
                 download_dir_holder['path'] = download_path
             except Exception as e:
@@ -2178,7 +2191,8 @@ class DICOMDownloadClient:
                 modality_filter=modality_filter,
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
-                derived_keywords=derived_keywords, series_metadata=series_metadata
+                derived_keywords=derived_keywords, series_metadata=series_metadata,
+                **({'allow_partial_retrieval': True} if allow_partial_retrieval else {}),
             )
 
         if not download_dir or _stopping():
@@ -2193,6 +2207,8 @@ class DICOMDownloadClient:
 
         if hasattr(self, 'download_stats'):
             results['retrieval'] = self.download_stats.get_summary()
+            if self.download_stats.errors:
+                results['retrieval_errors'] = self.download_stats.errors
 
         if auto_organize:
             # 步骤2: 整理DICOM文件
