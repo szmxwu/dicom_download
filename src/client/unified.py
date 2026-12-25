@@ -54,9 +54,11 @@ from src.core.qc import assess_series_quality_converted as assess_series_quality
 from src.core.qc import assess_series_quality as assess_series_quality_impl
 from src.utils.offload import run_cpu_bound
 from src.utils.memory import (
-    estimate_series_memory_gb,
+    estimate_series_memory,
     estimate_workflow_memory_gb,
+    get_cgroup_limit_gb,
     heavy_processing_slot,
+    large_workload,
 )
 from pynetdicom import AE, evt, AllStoragePresentationContexts, build_context
 from pynetdicom.sop_class import (
@@ -1380,34 +1382,48 @@ class DICOMDownloadClient:
         return self._cmove_base_timeouts['standard']
 
     def organize_dicom_files(self, extract_dir, organized_dir=None, output_format='nifti', min_series_files=None):
-        """按Series整理并转换；串行路径与并行worker共用全局重处理背压。"""
-        with heavy_processing_slot(
-            estimated_gb=run_cpu_bound(estimate_workflow_memory_gb, extract_dir),
+        """Serial organization acquires the same per-series budget as the pipeline."""
+        return organize_dicom_files_impl(
+            self, extract_dir, organized_dir, output_format, min_series_files=min_series_files,
+            memory_slot=self._series_memory_slot,
+        )
+
+    def _series_memory_slot(self, series_path, output_format):
+        try:
+            sizing = run_cpu_bound(estimate_series_memory, series_path)
+        except MemoryError:
+            logger.error('[MEMORY] event=allocation_failed stage=series_sizing reason=runtime_memory_error')
+            raise
+        limit = get_cgroup_limit_gb()
+        disk_backed = (output_format in ('nifti', 'npz') and sizing.ct_plane_gib is not None
+                       and sizing.ct_plane_gib < sizing.peak_gib and large_workload(sizing.peak_gib, limit))
+        return heavy_processing_slot(
+            estimated_gb=sizing.ct_plane_gib if disk_backed else sizing.peak_gib,
             cancel_check=getattr(self, 'memory_cancel_check', None),
-        ):
-            return organize_dicom_files_impl(
-                self, extract_dir, organized_dir, output_format,
-                min_series_files=min_series_files
-            )
+            stage='conversion_and_preview', series=sizing, disk_backed=disk_backed,
+        ), disk_backed
 
     def _process_single_series(self, series_path, series_folder, output_format='nifti', min_series_files=None):
         """处理单个Series目录；转换和预览共享跨任务重内存槽位。"""
-        with heavy_processing_slot(
-            estimated_gb=run_cpu_bound(estimate_series_memory_gb, series_path),
-            cancel_check=getattr(self, 'memory_cancel_check', None),
-        ):
+        slot, disk_backed = DICOMDownloadClient._series_memory_slot(self, series_path, output_format)
+        with slot:
             return process_single_series_impl(
                 self, series_path, series_folder, series_path,
-                output_format=output_format, min_series_files=min_series_files
+                output_format=output_format, min_series_files=min_series_files,
+                **({'disk_backed': True} if disk_backed else {}),
             )
     
-    def convert_dicom_to_nifti(self, series_dir, series_name, dicom_files=None, sample_dcm=None, modality=None):
+    def convert_dicom_to_nifti(self, series_dir, series_name, dicom_files=None, sample_dcm=None, modality=None,
+                              *, disk_backed=False):
         """将DICOM序列转换为NIfTI格式"""
-        return convert_dicom_to_nifti_impl(self, series_dir, series_name, dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality)
+        return convert_dicom_to_nifti_impl(self, series_dir, series_name, dicom_files=dicom_files,
+                                         sample_dcm=sample_dcm, modality=modality, disk_backed=disk_backed)
     
-    def _convert_to_npz(self, series_dir, series_name, dicom_files=None, sample_dcm=None, modality=None):
+    def _convert_to_npz(self, series_dir, series_name, dicom_files=None, sample_dcm=None, modality=None,
+                        *, disk_backed=False):
         """将DICOM序列转换为NPZ格式，并按照要求规范化方向（CPU 密集，eventlet 下卸载到真实线程）"""
-        return run_cpu_bound(convert_to_npz_impl, self, series_dir, series_name, dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality)
+        return run_cpu_bound(convert_to_npz_impl, self, series_dir, series_name, dicom_files=dicom_files,
+                             sample_dcm=sample_dcm, modality=modality, disk_backed=disk_backed)
 
     def _normalize_and_save_npz(self, nii_path, npz_path):
         """加载NIfTI，利用DICOM方向信息规范化并保存为NPZ（CPU 密集，eventlet 下卸载到真实线程）"""
@@ -1453,7 +1469,7 @@ class DICOMDownloadClient:
             sample_tags = None
             try:
                 logger.info(f"[CACHE] Reading sample DICOM for tags: {dicom_files[0]}")
-                sample_dcm = pydicom.dcmread(dicom_files[0], force=True)
+                sample_dcm = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
                 sample_tags = self._build_sample_tags(sample_dcm)
                 if not sample_tags.get('Modality'):
                     sample_tags['Modality'] = modality
@@ -1735,6 +1751,7 @@ class DICOMDownloadClient:
         with heavy_processing_slot(
             estimated_gb=run_cpu_bound(estimate_workflow_memory_gb, organized_dir, bytes_per_voxel=4.0),
             cancel_check=getattr(self, 'memory_cancel_check', None),
+            stage='metadata_and_qc',
         ):
             return extract_dicom_metadata_impl(
                 organized_dir=organized_dir,
@@ -2222,6 +2239,8 @@ class DICOMDownloadClient:
                 def _metadata_worker():
                     try:
                         excel_holder['path'] = self.extract_dicom_metadata(organized_dir, output_excel=excel_path)
+                    except MemoryError:
+                        excel_holder['memory_error'] = True
                     except Exception as e:
                         logger.error(f"❌ Metadata extraction error: {e}")
                         import traceback
@@ -2257,7 +2276,9 @@ class DICOMDownloadClient:
                 # 193 上多个 2019 年老 CT 因此失败）
                 results['success'] = True
                 if not excel_file:
-                    results['metadata_warning'] = 'metadata extraction failed or timed out'
+                    results['metadata_warning'] = ('metadata/QC memory budget or allocation failed'
+                                                   if excel_holder.get('memory_error')
+                                                   else 'metadata extraction failed or timed out')
 
         elif getattr(self, '_retrieved_folders', None):
             # Explicit raw mode still needs an allowlist for Web packaging.

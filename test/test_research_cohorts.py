@@ -281,3 +281,37 @@ def test_source_rejects_legacy_web_before_submit_and_does_not_publish_workbook_o
   z.writestr('data.xlsx',b'xlsx')
  with pytest.raises(CohortDenied,match='NO_RESEARCH_ARTIFACTS'):
   extract_research_files(archive,tmp_path/'out',500)
+
+
+def test_incident_diagnostics_expose_safe_codes_with_no_queue_changes(cohort):
+    c, s = cohort
+    cid, control = start(c, s)
+    worker = CohortWorker(c, root_owned=False)
+    worker.ingest()
+    original = worker.ledger.state(cid)['cases'][0]
+    worker.ledger.update(cid, dict(original, state='HOLD', reason='SOURCE_OR_REVIEW_REJECTED',
+                                   resume_state='ACQUIRING', source_queue_only=True,
+                                   source_task_id='a' * 32, retained_source_error='SOURCE_ZIP_METADATA'))
+    status = worker.emit(s)
+    incident = control.public(cid, s['certificate_sha256'])['incidents'][0]
+    assert status['state'] == 'COMPLETE_WITH_FAILURES'
+    assert incident['reason'] == 'SOURCE_OR_REVIEW_REJECTED'
+    assert incident['diagnostic']['phase'] == 'ACQUIRING'
+    assert incident['diagnostic']['code'] == 'SOURCE_ZIP_METADATA'
+    assert incident['requires_action'] is False
+    assert 'source_task_id' not in json.dumps(incident)
+
+
+def test_incident_diagnostics_omit_unbound_codes_and_arbitrary_text():
+    from src.research_export.cohort_worker import incident_detail
+
+    row = dict(state='HOLD', resume_state='VERIFYING', source_rejection_code='/private/source',
+               format_rejection_code='constant_nifti', source_failure_code='NO_MATCHING_SERIES',
+               source_failure_for_task='a' * 32, source_task_id='b' * 32)
+    generic = incident_detail(row, 'SOURCE_OR_REVIEW_REJECTED')
+    assert generic['code'] == 'SOURCE_OR_REVIEW_REJECTED'
+    assert '/private' not in json.dumps(generic)
+    assert incident_detail(row, 'SOURCE_FORMAT_VALIDATION_REJECTED')['code'] == 'constant_nifti'
+    assert incident_detail(row, 'SOURCE_TASK_FAILED')['code'] == 'SOURCE_TASK_FAILED'
+    row['source_failure_for_task'] = row['source_task_id']
+    assert incident_detail(row, 'SOURCE_TASK_FAILED')['code'] == 'NO_MATCHING_SERIES'

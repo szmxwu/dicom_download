@@ -1,5 +1,5 @@
 [Unit]
-Description=Recover 193 DICOM web service from sustained memory reclaim
+Description=Reclaim 193 DICOM file cache and recover stalled Web service
 After=dicom193-managed.service
 
 [Service]
@@ -10,6 +10,7 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
+ReadWritePaths=-/sys/fs/cgroup/system.slice/dicom193-managed.service/memory.reclaim
 ProtectHome=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any

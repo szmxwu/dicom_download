@@ -1,4 +1,5 @@
 import io
+import errno
 import json
 import os
 from types import SimpleNamespace
@@ -59,3 +60,46 @@ def test_memory_sample_observes_pressure_and_oom_events(tmp_path, monkeypatch):
     assert not watchdog.should_log_memory(sample, old, pid, True, 90)
     sample['service_bytes']['current'] = 9 * 1024**2
     assert watchdog.should_log_memory(sample, old, pid, True, 90)
+
+
+def test_cache_reclaim_recovers_measured_active_cache_without_relaxing_budget():
+    gib = watchdog.GIB
+    sample = {
+        'service_bytes': {'current': 10 * gib, 'high': 10 * gib, 'max': 12 * gib},
+        'memory_stat_bytes': {'file': int(9.26 * gib), 'active_file': int(8.39 * gib),
+                              'inactive_file': int(.87 * gib), 'file_dirty': int(.09 * gib),
+                              'file_mapped': 0, 'file_writeback': 0, 'shmem': 0},
+        'psi_avg10': {'full': 0},
+    }
+    queue = {'running': 3, 'pending': 0}
+    assert watchdog.reclaim_budget(sample, queue) == 2 * gib
+    assert watchdog.reclaim_budget(sample, None) == 0
+    assert watchdog.reclaim_budget(sample, {'running': 0, 'pending': 0}) == 0
+    sample['memory_stat_bytes']['inactive_file'] = 8 * gib
+    assert watchdog.reclaim_budget(sample, queue) == 0
+    sample['memory_stat_bytes']['inactive_file'] = 0
+    sample['service_bytes'].update(high=24 * gib, max=28 * gib)
+    assert watchdog.reclaim_budget(sample, queue) == 0
+    sample['service_bytes']['current'] = 24 * gib
+    sample['memory_stat_bytes']['file'] = 0
+    assert watchdog.reclaim_budget(sample, queue) == 0
+    sample['memory_stat_bytes']['file'] = 22 * gib
+    sample['memory_stat_bytes']['file_dirty'] = 2 * gib
+    assert watchdog.reclaim_budget(sample, queue) == 0
+    sample['memory_stat_bytes']['file_dirty'] = 0
+    sample['psi_avg10']['full'] = 25
+    assert watchdog.reclaim_budget(sample, queue) == 0
+    sample['psi_avg10'].clear()
+    assert watchdog.reclaim_budget(sample, queue) == 0
+
+
+def test_reclaim_is_scoped_to_file_pages_and_accounts_for_partial_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(watchdog, 'CGROUP', tmp_path)
+    assert watchdog.reclaim_file_cache(1024) == 'ok'
+    assert (tmp_path / 'memory.reclaim').read_text() == '1024 swappiness=0\n'
+
+    def partial(path, content, encoding):
+        raise OSError(errno.EAGAIN, 'partially reclaimed')
+
+    monkeypatch.setattr(watchdog.Path, 'write_text', partial)
+    assert watchdog.reclaim_file_cache(1024) == 'partial'

@@ -10,8 +10,10 @@ import math
 import os
 import threading
 import time
+import uuid
 import zipfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger('DICOMApp')
@@ -48,7 +50,17 @@ _heavy_slots = threading.BoundedSemaphore(_MAX_HEAVY_WORKERS)
 _heavy_state_lock = threading.Lock()
 _heavy_active = 0
 _heavy_reserved_gb = 0.0
-_last_pressure_log = 0.0
+_exclusive_active = False
+_exclusive_waiters = 0
+
+
+@dataclass(frozen=True)
+class SeriesMemory:
+    peak_gib: float
+    files: int = 0
+    frames: int = 0
+    max_frame_pixels: int = 0
+    ct_plane_gib: float | None = None
 
 
 def get_available_memory_gb():
@@ -178,6 +190,10 @@ def estimate_volume_memory_gb(shape, dtype='float32', bytes_per_voxel=None):
 
 def estimate_dicom_series_memory_gb(series_path, bytes_per_voxel=None):
     """Sum header sizes without retaining datasets or reading pixel data."""
+    return _dicom_series_memory(series_path, bytes_per_voxel).peak_gib
+
+
+def _dicom_series_memory(series_path, bytes_per_voxel=None):
     try:
         files = [
             os.path.join(series_path, name) for name in os.listdir(series_path)
@@ -185,29 +201,45 @@ def estimate_dicom_series_memory_gb(series_path, bytes_per_voxel=None):
             and not name.lower().endswith(('.json', '.nii', '.nii.gz', '.npz', '.png', '.xlsx'))
         ]
         if not files:
-            return _DEFAULT_ESTIMATE_GB
+            return SeriesMemory(_DEFAULT_ESTIMATE_GB)
         import pydicom
-        tags = ['Rows', 'Columns', 'NumberOfFrames', 'BitsAllocated', 'SamplesPerPixel']
+        tags = ['Rows', 'Columns', 'NumberOfFrames', 'BitsAllocated', 'SamplesPerPixel', 'Modality']
         total = 0
         incomplete = False
+        frame_count = max_pixels = 0
+        ct_matrix = None
+        plain_ct = len(files) > 1
         for path in files:
             try:
                 header = pydicom.dcmread(path, force=True, stop_before_pixels=True, specific_tags=tags)
                 rows, cols = int(header.Rows), int(header.Columns)
                 frames = int(getattr(header, 'NumberOfFrames', 1) or 1)
                 channels = int(getattr(header, 'SamplesPerPixel', 1) or 1)
-                width = (int(header.BitsAllocated) + 7) // 8
+                bits = int(header.BitsAllocated)
+                width = (bits + 7) // 8
                 if min(rows, cols, frames, channels, width) <= 0:
                     raise ValueError('Invalid DICOM dimensions')
                 total += rows * cols * frames * channels * max(
                     bytes_per_voxel or _BYTES_PER_VOXEL, width * 2)
+                frame_count += frames
+                max_pixels = max(max_pixels, rows * cols * channels)
+                ct_matrix = ct_matrix or (rows, cols)
+                plain_ct = (plain_ct and header.get('Modality') == 'CT' and frames == channels == 1
+                            and bits in (8, 16) and (rows, cols) == ct_matrix)
+            except MemoryError:
+                raise
             except Exception:
                 incomplete = True
         if incomplete:
             logger.warning('[MEMORY] Incomplete DICOM sizing, reserving fallback in addition to known pixels')
-        return total / _GIB + (_DEFAULT_ESTIMATE_GB if incomplete else 0.5)
+        peak = total / _GIB + (_DEFAULT_ESTIMATE_GB if incomplete else 0.5)
+        # Budget for one decoded plane, probe buffers, and the retained header set.
+        # The full float32 volume is file-backed in this conversion path.
+        plane_peak = 2 + (max_pixels * 64 + len(files) * 256 * 1024) / _GIB
+        return SeriesMemory(peak, len(files), frame_count, max_pixels,
+                            plane_peak if plain_ct and not incomplete else None)
     except (ImportError, OSError):
-        return _DEFAULT_ESTIMATE_GB
+        return SeriesMemory(_DEFAULT_ESTIMATE_GB)
 
 
 def estimate_converted_file_memory_gb(filepath, bytes_per_voxel=None):
@@ -238,6 +270,10 @@ def estimate_converted_file_memory_gb(filepath, bytes_per_voxel=None):
 
 def estimate_series_memory_gb(series_path, bytes_per_voxel=None):
     """Estimate a series from converted output when present, otherwise DICOM."""
+    return estimate_series_memory(series_path, bytes_per_voxel).peak_gib
+
+
+def estimate_series_memory(series_path, bytes_per_voxel=None):
     try:
         names = sorted(os.listdir(series_path))
         converted = [
@@ -245,10 +281,11 @@ def estimate_series_memory_gb(series_path, bytes_per_voxel=None):
             if name.lower().endswith(('.nii', '.nii.gz', '.npz'))
         ]
         if converted:
-            return estimate_converted_file_memory_gb(converted[0], bytes_per_voxel)
+            return SeriesMemory(max(estimate_converted_file_memory_gb(path, bytes_per_voxel)
+                                    for path in converted), len(converted))
     except OSError:
-        return _DEFAULT_ESTIMATE_GB
-    return estimate_dicom_series_memory_gb(series_path, bytes_per_voxel)
+        return SeriesMemory(_DEFAULT_ESTIMATE_GB)
+    return _dicom_series_memory(series_path, bytes_per_voxel)
 
 
 def estimate_workflow_memory_gb(root_path, bytes_per_voxel=None):
@@ -269,13 +306,20 @@ def estimate_workflow_memory_gb(root_path, bytes_per_voxel=None):
         return _DEFAULT_ESTIMATE_GB
 
 
-def _pressure_log_due():
-    global _last_pressure_log
-    now = time.monotonic()
-    if now - _last_pressure_log < _PRESSURE_LOG_INTERVAL_SEC:
-        return False
-    _last_pressure_log = now
-    return True
+def large_workload(estimate, limit):
+    return estimate >= (min(limit / 4, 16.0) if limit is not None else 8.0)
+
+
+def cgroup_memory_events():
+    group = _cgroup_group()
+    if group is None:
+        return {}
+    try:
+        folder = _CGROUP_ROOT / group.lstrip('/')
+        fields = dict(line.split() for line in (folder / 'memory.events').read_text().splitlines())
+        return {key: int(fields[key]) for key in ('high', 'max', 'oom', 'oom_kill') if key in fields}
+    except (OSError, ValueError):
+        return {}
 
 
 def _check_cancelled(cancel_check):
@@ -284,78 +328,112 @@ def _check_cancelled(cancel_check):
 
 
 @contextmanager
-def heavy_processing_slot(estimated_gb=None, cancel_check=None):
-    """Acquire a worker slot and reserve its estimated peak memory.
-
-    Active work can release reservations. If even the first worker cannot
-    start for a sustained interval, abort the workflow instead of dropping series.
-    """
-    global _heavy_active, _heavy_reserved_gb
+def heavy_processing_slot(estimated_gb=None, cancel_check=None, *, stage='heavy',
+                          series=None, disk_backed=False):
+    """Admit weighted work and drain existing workers before a large operation."""
+    global _heavy_active, _heavy_reserved_gb, _exclusive_active, _exclusive_waiters
+    _check_cancelled(cancel_check)
     estimate = max(0.0, estimated_gb if estimated_gb is not None else _DEFAULT_ESTIMATE_GB)
-    hard_limit = get_cgroup_limit_gb()
-    if hard_limit is not None and estimate + _CGROUP_RESERVE_GIB > hard_limit:
-        raise MemoryError(
-            f'Estimated heavy-processing peak {estimate:.2f} GiB plus '
-            f'{_CGROUP_RESERVE_GIB:.2f} GiB reserve exceeds service limit {hard_limit:.2f} GiB'
+    limit = get_cgroup_limit_gb()
+    exclusive = disk_backed or large_workload(estimate, limit)
+    started = time.monotonic()
+    next_log = started
+    operation = uuid.uuid4().hex[:12]
+    available = headroom = None
+    active = reserved = 0
+
+    def report(event, reason, level):
+        logger.log(
+            level, '[MEMORY] event=%s stage=%s operation=%s reason=%s mode=%s waited_s=%.1f '
+            'estimate_gib=%.2f full_estimate_gib=%s host_available_gib=%s '
+            'cgroup_headroom_gib=%s cgroup_limit_gib=%s reserved_gib=%.2f '
+            'active=%d required_reserve_gib=%.2f host_reserve_gib=%.2f '
+            'files=%d frames=%d max_frame_pixels=%d cgroup_events=%s',
+            event, stage, operation, reason, 'disk_backed' if disk_backed else 'exclusive' if exclusive else 'shared',
+            time.monotonic() - started, estimate,
+            round(series.peak_gib, 2) if series else None, available, headroom, limit, reserved, active,
+            _CGROUP_RESERVE_GIB, _MIN_AVAILABLE_GB, series.files if series else 0,
+            series.frames if series else 0, series.max_frame_pixels if series else 0, cgroup_memory_events(),
         )
 
-    available_gb = None
+    if limit is not None and estimate + _CGROUP_RESERVE_GIB > limit:
+        available = get_available_memory_gb()
+        headroom = get_cgroup_headroom_gb()
+        with _heavy_state_lock:
+            active, reserved = _heavy_active, _heavy_reserved_gb
+        report('rejected', 'service_limit', logging.ERROR)
+        raise MemoryError(
+            f'Estimated heavy-processing peak {estimate:.2f} GiB plus '
+            f'{_CGROUP_RESERVE_GIB:.2f} GiB reserve exceeds service limit {limit:.2f} GiB'
+        )
+
+    waiting_exclusive = exclusive
+    if waiting_exclusive:
+        with _heavy_state_lock:
+            _exclusive_waiters += 1
     idle_since = None
-    while True:
-        _check_cancelled(cancel_check)
-        acquired = _heavy_slots.acquire(timeout=_PRESSURE_RETRY_SEC)
-        if not acquired:
-            idle_since = None
-            continue
-        try:
-            _check_cancelled(cancel_check)
-        except BaseException:
-            _heavy_slots.release()
-            raise
-
-        available_gb = get_available_memory_gb()
-        group_gb = get_cgroup_headroom_gb()
-        with _heavy_state_lock:
-            reserved_before = _heavy_reserved_gb
-            group_blocked = (
-                group_gb is not None
-                and group_gb - reserved_before - estimate < _CGROUP_RESERVE_GIB
-            )
-            host_blocked = (
-                available_gb is not None
-                and available_gb - reserved_before - estimate < _MIN_AVAILABLE_GB
-            )
-            should_wait = group_blocked or host_blocked
-            if not should_wait:
-                _heavy_active += 1
-                _heavy_reserved_gb += estimate
-            log_pressure = should_wait and _pressure_log_due()
-
-        if not should_wait:
-            break
-        _heavy_slots.release()
-        if reserved_before:
-            idle_since = None
-        elif idle_since is None:
-            idle_since = time.monotonic()
-        elif time.monotonic() - idle_since >= _MAX_IDLE_PRESSURE_SEC:
-            raise MemoryError('No safe memory budget for the workflow after sustained pressure')
-        if log_pressure:
-            logger.warning(
-                '[MEMORY] Deferring heavy work: estimated=%.2f GiB, reserved=%.2f GiB, '
-                'service_working_set_headroom=%s, host_available=%s',
-                estimate, reserved_before,
-                f'{group_gb:.2f} GiB' if group_gb is not None else 'unknown',
-                f'{available_gb:.2f} GiB' if available_gb is not None else 'unknown'
-            )
-        # acquire() 在有空闲 worker 时会立即返回；必须显式让出 eventlet hub，
-        # 否则内存压力路径会 busy-spin，取消回调和 HTTP 都得不到执行。
-        time.sleep(_PRESSURE_RETRY_SEC)
-
+    admitted = False
+    reason = ''
     try:
-        yield available_gb
+        while True:
+            _check_cancelled(cancel_check)
+            available = get_available_memory_gb()
+            headroom = get_cgroup_headroom_gb()
+            with _heavy_state_lock:
+                active, reserved = _heavy_active, _heavy_reserved_gb
+                group_blocked = headroom is not None and headroom - reserved - estimate < _CGROUP_RESERVE_GIB
+                host_blocked = available is not None and available - reserved - estimate < _MIN_AVAILABLE_GB
+                if _exclusive_active or (active if exclusive else _exclusive_waiters):
+                    reason = 'exclusive_queue'
+                elif group_blocked or host_blocked:
+                    reason = 'host_and_cgroup_budget' if group_blocked and host_blocked else (
+                        'cgroup_budget' if group_blocked else 'host_budget')
+                elif not _heavy_slots.acquire(blocking=False):
+                    reason = 'worker_limit'
+                else:
+                    _heavy_active += 1
+                    _heavy_reserved_gb += estimate
+                    _exclusive_active = exclusive
+                    if waiting_exclusive:
+                        _exclusive_waiters -= 1
+                        waiting_exclusive = False
+                    admitted = True
+            if admitted:
+                break
+
+            now = time.monotonic()
+            if active or reason in ('exclusive_queue', 'worker_limit'):
+                idle_since = None
+            elif idle_since is None:
+                idle_since = now
+            elif now - idle_since >= _MAX_IDLE_PRESSURE_SEC:
+                report('rejected', reason, logging.ERROR)
+                raise MemoryError('No safe memory budget for the workflow after sustained pressure')
+            if now >= next_log:
+                report('waiting', reason, logging.WARNING if reason.endswith('budget') else logging.INFO)
+                next_log = now + _PRESSURE_LOG_INTERVAL_SEC
+            # Yield even with an idle semaphore so HTTP and cancellation stay responsive.
+            time.sleep(_PRESSURE_RETRY_SEC)
+
+        if exclusive or reason:
+            report('admitted', 'reservation_granted', logging.INFO)
+        yield available
+    except MemoryError:
+        if admitted:
+            available = get_available_memory_gb()
+            headroom = get_cgroup_headroom_gb()
+            with _heavy_state_lock:
+                active, reserved = _heavy_active, _heavy_reserved_gb
+            report('allocation_failed', 'runtime_memory_error', logging.ERROR)
+        raise
     finally:
-        with _heavy_state_lock:
-            _heavy_active = max(0, _heavy_active - 1)
-            _heavy_reserved_gb = max(0.0, _heavy_reserved_gb - estimate)
-        _heavy_slots.release()
+        if waiting_exclusive or admitted:
+            with _heavy_state_lock:
+                if waiting_exclusive:
+                    _exclusive_waiters -= 1
+                if admitted:
+                    _heavy_active -= 1
+                    _heavy_reserved_gb = max(0.0, _heavy_reserved_gb - estimate)
+                    if exclusive:
+                        _exclusive_active = False
+                    _heavy_slots.release()

@@ -236,6 +236,10 @@ class DICOMProcessor {
                 'status_running': 'Processing...',
                 'status_completed': 'Completed',
                 'status_failed': 'Failed',
+                'retrieval_partial': 'Complete',
+                'retrieval_all_failed': 'Retrieval failed',
+                'retrieval_incomplete_detail': 'Some planned series could not be retrieved. No ZIP is available for this study.',
+                'retrieval_all_failed_detail': 'None of the planned series could be verified.',
                 'status_cancelled': 'Cancelled',
                 'status_unknown': 'Unknown Status',
                 'task_completed_message': 'Processing completed!',
@@ -422,6 +426,10 @@ class DICOMProcessor {
                 'status_running': '处理中...',
                 'status_completed': '已完成',
                 'status_failed': '处理失败',
+                'retrieval_partial': '已完成',
+                'retrieval_all_failed': '取图失败',
+                'retrieval_incomplete_detail': '部分计划序列未能取回，此检查无法下载 ZIP。',
+                'retrieval_all_failed_detail': '所有计划序列均未通过取图校验。',
                 'status_cancelled': '已取消',
                 'status_unknown': '未知状态',
                 'task_completed_message': '处理完成！',
@@ -1471,7 +1479,7 @@ class DICOMProcessor {
         this.updateProgress(data.progress, data.current_step);
         
         // 更新状态
-        this.updateStatus(data.status);
+        this.updateStatus(data.status, data.retrieval_notice);
         
         // 更新日志
         if (data.logs && data.logs.length > 0) {
@@ -1482,7 +1490,7 @@ class DICOMProcessor {
         if (data.status === 'completed') {
             this.handleTaskCompleted();
         } else if (data.status === 'failed' || data.status === 'cancelled') {
-            this.handleTaskFailed(data.status);
+            this.handleTaskFailed(data.status, data.retrieval_notice);
         }
     }
 
@@ -1551,7 +1559,22 @@ class DICOMProcessor {
     }
 
     // 更新状态
-    updateStatus(status) {
+    retrievalBadge(notice, t = this.translations[this.currentLang]) {
+        const verified = notice?.verified;
+        const total = notice?.total;
+        if (!Number.isSafeInteger(verified) || !Number.isSafeInteger(total) || verified < 0 || verified >= total) {
+            return null;
+        }
+        const partial = verified > 0;
+        return {
+            label: `${partial ? t.retrieval_partial : t.retrieval_all_failed} (${verified}/${total})`,
+            color: partial ? 'warning text-dark' : 'danger',
+            detail: partial ? t.retrieval_incomplete_detail : t.retrieval_all_failed_detail,
+            partial
+        };
+    }
+
+    updateStatus(status, retrievalNotice) {
         const statusElement = document.getElementById('currentStatus');
         if (!statusElement) return;
 
@@ -1568,10 +1591,12 @@ class DICOMProcessor {
                 statusText = t.status_completed;
                 statusClass = 'bg-success';
                 break;
-            case 'failed':
-                statusText = t.status_failed;
-                statusClass = 'bg-danger';
+            case 'failed': {
+                const badge = this.retrievalBadge(retrievalNotice, t);
+                statusText = badge?.label || t.status_failed;
+                statusClass = `bg-${badge?.color || 'danger'}`;
                 break;
+            }
             case 'cancelled':
                 statusText = t.status_cancelled;
                 statusClass = 'bg-warning';
@@ -1681,16 +1706,43 @@ class DICOMProcessor {
     }
 
     // 处理任务失败
-    handleTaskFailed(status) {
-        const message = status === 'cancelled'
-            ? this.translations[this.currentLang]['task_cancelled']
-            : this.translations[this.currentLang]['task_failed_message'];
-        this.showError(message);
-        
-        // 隐藏取消按钮
+    async handleTaskFailed(status, retrievalNotice) {
+        const task = this.currentTask;
+        if (task.handlingFailure) return;
+        task.handlingFailure = true;
+        const t = this.translations[this.currentLang];
+        const badge = this.retrievalBadge(retrievalNotice, t);
         this.hideCancelButton();
-        
-        this.currentTask = null;
+        if (badge?.partial) {
+            this.showRetrievalWarning(badge);
+        } else {
+            this.showError(badge ? `${badge.label}. ${badge.detail}`
+                : status === 'cancelled' ? t.task_cancelled : t.task_failed_message);
+        }
+        if (status === 'failed' && task.type === 'batch') {
+            try {
+                const response = await fetch(`/api/task/${task.id}/status`);
+                if (response.ok) {
+                    const data = await response.json();
+                    if (this.currentTask === task && data.result?.batch_results) {
+                        this.showResultCard(data.result);
+                    }
+                }
+            } catch (error) {
+                console.error('Failed to load batch details:', error);
+            }
+        }
+        if (this.currentTask === task) this.currentTask = null;
+    }
+
+    showRetrievalWarning(badge) {
+        const resultCard = document.getElementById('resultCard');
+        const resultContent = document.getElementById('resultContent');
+        resultContent.innerHTML = `<div class="alert alert-warning mb-0" role="alert">
+            <strong>${this.escapeHtml(badge.label)}</strong>
+            <div>${this.escapeHtml(badge.detail)}</div>
+        </div>`;
+        resultCard.style.display = 'block';
     }
 
     // 显示结果卡片
@@ -1766,7 +1818,8 @@ class DICOMProcessor {
                 return {
                     accession_number: String(r.accession_number || r.accno || '-'),
                     success: Boolean(r.success),
-                    error: r.error ? String(r.error) : ''
+                    error: r.error ? String(r.error) : '',
+                    retrieval_badge: this.retrievalBadge(r.retrieval_notice)
                 };
             });
         }
@@ -1939,7 +1992,9 @@ class DICOMProcessor {
                     ${result.total_failed > 0 ? `
                     <div class="alert alert-warning">
                         <i class="fas fa-exclamation-triangle"></i>
-                        <strong>部分研究处理失败</strong>：${result.total_failed} 个检查未成功，下载包中仅包含成功研究的结果。
+                        ${result.result_zip
+                            ? `${result.total_failed} 个检查未完成，批量 ZIP 仅包含成功的检查。`
+                            : `${result.total_failed} 个检查未完成，本批次无可下载的 ZIP。`}
                     </div>
                     ` : ''}
                     <div class="d-grid">
@@ -1969,7 +2024,8 @@ class DICOMProcessor {
                                 ${result.batch_results.filter(r => !r.success && r.error).map(r => `
                                     <tr>
                                         <td><code>${this.escapeHtml(r.accession_number)}</code></td>
-                                        <td class="text-danger">${this.escapeHtml(r.error)}</td>
+                                        <td>${r.retrieval_badge ? `<span class="badge bg-${r.retrieval_badge.color}">${this.escapeHtml(r.retrieval_badge.label)}</span> ` : ''}
+                                            <span class="${r.retrieval_badge?.partial ? 'text-body' : 'text-danger'}">${this.escapeHtml(r.error)}</span></td>
                                     </tr>
                                 `).join('')}
                             </tbody>
@@ -2414,8 +2470,11 @@ class DICOMProcessor {
             const accLabel = task.accession_number || task.task_id.substring(0, 8);
             // 失败状态显示简短原因，其他显示状态文本
             let statusHtml = '';
-            if (task.status === 'failed' && task.error_summary) {
-                statusHtml = `<span class="badge bg-${statusColor}" title="${task.status}">${task.error_summary}</span>`;
+            const badge = task.status === 'failed' ? this.retrievalBadge(task.retrieval_notice, t) : null;
+            if (badge) {
+                statusHtml = `<span class="badge bg-${badge.color}" title="${this.escapeHtml(badge.detail)}">${this.escapeHtml(badge.label)}</span>`;
+            } else if (task.status === 'failed' && task.error_summary) {
+                statusHtml = `<span class="badge bg-${statusColor}">${this.escapeHtml(task.error_summary)}</span>`;
             } else {
                 const statusText = t[`status_${task.status}`] || task.status;
                 statusHtml = `<span class="badge bg-${statusColor}">${statusText}</span>`;

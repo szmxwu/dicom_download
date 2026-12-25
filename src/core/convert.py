@@ -20,12 +20,15 @@ DICOM 转换模块。
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
+import mmap
 import locale
 import os
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +49,7 @@ from src.core.series_filter import is_mosaic, VolumeEvidence
 from src.core.constants import is_overlay_output, native_primary_volumes, primary_output_name
 from src.core.preview import _LazyReorientedData
 from src.core.volume_io import seekable_nifti
+from src.utils.memory import cgroup_memory_events
 from src.utils.offload import run_cpu_bound
 
 if TYPE_CHECKING:
@@ -946,11 +950,12 @@ def verify_and_fix_orientation(nifti_img, datasets, series_name='', slice_loader
         return nifti_img, result
 
 
-def _write_orientation_image(img, affine, result, destination):
+def _write_orientation_image(img, affine, result, destination, *, release_pages=None):
     """Write a corrected 3D NIfTI using axial planes and bounded buffers."""
     data = img.dataobj
     h, w, depth = data.shape
     flip = result['flip_axis']
+    planes_per_batch = max(1, 64 * 1024**2 // (h * w * img.get_data_dtype().itemsize))
     inversion = None
     if 'grayscale_inversion' in result['fixes']:
         minimum, maximum = np.inf, -np.inf
@@ -958,6 +963,8 @@ def _write_orientation_image(img, affine, result, destination):
             plane = np.asarray(data[:, :, z])
             minimum = np.minimum(minimum, plane.min())
             maximum = np.maximum(maximum, plane.max())
+            if release_pages and (z + 1) % planes_per_batch == 0:
+                release_pages()
         inversion = float(minimum) + float(maximum)
 
     def plane_at(z):
@@ -996,6 +1003,8 @@ def _write_orientation_image(img, affine, result, destination):
             if flip == 2:
                 stream.seek(offset + (depth - 1 - z) * h * w * dtype.itemsize)
             stream.write(plane.tobytes(order='F'))
+            if release_pages and (z + 1) % planes_per_batch == 0:
+                release_pages()
 
     if reverse_gzip:
         # Write reverse planes to an uncompressed scratch file. This avoids
@@ -1098,7 +1107,8 @@ def convert_dicom_to_nifti(
     series_name: str,
     dicom_files: Optional[List[str]] = None,
     sample_dcm=None,
-    modality: Optional[str] = None
+    modality: Optional[str] = None,
+    *, disk_backed: bool = False,
 ) -> Dict[str, Union[bool, str, int, List[str]]]:
     """
     将 DICOM 序列转换为 NIfTI 格式。
@@ -1154,7 +1164,7 @@ def convert_dicom_to_nifti(
         else:
             logger.warning(f"[CONVERT_CACHE] No dicom_files to cache for {series_name} before conversion")
 
-        nifti_result = convert_with_dcm2niix(
+        nifti_result = None if disk_backed else convert_with_dcm2niix(
             client, series_dir, series_name,
             dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality
         )
@@ -1186,11 +1196,12 @@ def convert_dicom_to_nifti(
                 except Exception:
                     pass
             return nifti_result
-        logger.warning(
-            "dcm2niix转换失败: series=%s, error=%s",
-            series_name,
-            nifti_result.get('error') if isinstance(nifti_result, dict) else 'unknown'
-        )
+        if not disk_backed:
+            logger.warning(
+                "dcm2niix转换失败: series=%s, error=%s",
+                series_name,
+                nifti_result.get('error') if isinstance(nifti_result, dict) else 'unknown'
+            )
 
         print("   ℹ️  Retrying conversion with Python libraries...")
         # CPU 密集（pydicom 批量解析 + numpy 堆叠 + nibabel gzip 写盘），
@@ -1198,7 +1209,8 @@ def convert_dicom_to_nifti(
         nifti_result = run_cpu_bound(
             convert_with_python_libs,
             client, series_dir, series_name,
-            dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality
+            dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality,
+            **({'disk_backed': True} if disk_backed else {}),
         )
         if nifti_result and nifti_result.get('success'):
             client._generate_series_preview(series_dir, series_name, nifti_result, sample_dcm, modality)
@@ -1223,6 +1235,8 @@ def convert_dicom_to_nifti(
                     pass
         return nifti_result
 
+    except MemoryError:
+        raise
     except Exception as e:
         print(f"   ❌ NIfTI conversion failed: {e}")
         return {'success': False, 'error': str(e)}
@@ -1234,7 +1248,8 @@ def convert_to_npz(
     series_name: str,
     dicom_files: Optional[List[str]] = None,
     sample_dcm=None,
-    modality: Optional[str] = None
+    modality: Optional[str] = None,
+    *, disk_backed: bool = False,
 ) -> Dict[str, Union[bool, str, int, float, List[str], List[int]]]:
     """
     将 DICOM 序列转换为归一化的 NPZ 格式。
@@ -1274,7 +1289,7 @@ def convert_to_npz(
             dicom_files = [str(p) for p in Path(series_dir).iterdir()
                            if p.is_file() and not p.name.startswith('.') and client._is_dicom_file(str(p))]
 
-        nifti_res = convert_with_dcm2niix(
+        nifti_res = None if disk_backed else convert_with_dcm2niix(
             client, series_dir, series_name,
             dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality
         )
@@ -1284,9 +1299,10 @@ def convert_to_npz(
             nifti_res = convert_with_python_libs(
                 client, series_dir, series_name,
                 dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality,
-                save_to_disk=False, write_mr_npz=True
+                save_to_disk=disk_backed, write_mr_npz=True,
+                **({'disk_backed': True, 'keep_source': True} if disk_backed else {}),
             )
-            used_python_libs_memory = True
+            used_python_libs_memory = not disk_backed
 
         if not (nifti_res and nifti_res.get('success')):
             return {'success': False, 'error': (nifti_res or {}).get('error') or 'Failed to generate base volume for NPZ'}
@@ -1356,6 +1372,8 @@ def convert_to_npz(
                 sample_dcm,
                 modality
             )
+        except MemoryError:
+            raise
         except Exception as e:
             print(f"   ⚠️  Preview generation failed: {e}")
 
@@ -1409,6 +1427,8 @@ def convert_to_npz(
             'qc_sample_indices': qc_summary.get('qc_sample_indices', [])
         }
 
+    except MemoryError:
+        raise
     except Exception as e:
         print(f"   ❌ NPZ conversion failed: {e}")
         return {'success': False, 'error': str(e)}
@@ -1420,7 +1440,19 @@ def _native_attempt(cmd, series_dir, *, mr_sources=None, individual=False, resea
     with tempfile.TemporaryDirectory(dir=root, prefix='.native-') as folder:
         args = list(cmd)
         args[args.index('-o') + 1] = folder
+        oom_kills_before = cgroup_memory_events().get('oom_kill')
         result = _run_subprocess_with_timeout(args, timeout=60 if individual else 300)
+        if result.returncode:
+            detail = (getattr(result, 'stderr', '') or '').lower()
+            if any(marker in detail for marker in ('out of memory', 'cannot allocate memory', 'bad_alloc')):
+                logger.error('[MEMORY] event=allocation_failed stage=dcm2niix reason=allocator_error')
+                raise MemoryError('dcm2niix could not allocate memory')
+            if result.returncode == -signal.SIGKILL:
+                oom_kills_after = cgroup_memory_events().get('oom_kill')
+                logger.error('[MEMORY] event=child_killed stage=dcm2niix signal=SIGKILL '
+                             'cgroup_oom_kill_before=%s cgroup_oom_kill_after=%s', oom_kills_before, oom_kills_after)
+                if oom_kills_before is not None and oom_kills_after is not None and oom_kills_after > oom_kills_before:
+                    raise MemoryError('dcm2niix was killed while the service recorded an OOM kill')
         stage = Path(folder)
         volumes = native_primary_volumes(sorted(
             p for p in stage.iterdir() if p.is_file() and p.name.endswith(('.nii.gz', '.nii'))))
@@ -1647,6 +1679,8 @@ def convert_with_dcm2niix(
                     if (idx + 1) % 10 == 0:
                         logger.info("Converted %d/%d files...", idx + 1, len(dicom_files))
 
+                except MemoryError:
+                    raise
                 except Exception as e:
                     logger.warning("Failed converting file %d: %s", idx + 1, e)
                 finally:
@@ -1765,6 +1799,13 @@ def convert_with_dcm2niix(
             logger.warning("dcm2niix failed for series %s: stderr=%s", output_name, result.stderr[:300])
         return {'success': False, 'error': result.stderr if result else 'dcm2niix failed'}
 
+    except MemoryError:
+        raise
+    except OSError as error:
+        if error.errno == errno.ENOMEM:
+            raise MemoryError('Unable to allocate memory for dcm2niix') from error
+        logger.error("dcm2niix conversion failed: %s", error)
+        return {'success': False, 'error': str(error)}
     except Exception as e:
         logger.error("dcm2niix conversion failed: %s", e)
         return {'success': False, 'error': str(e)}
@@ -2045,7 +2086,7 @@ def convert_with_python_libs(
     sample_dcm=None,
     modality: Optional[str] = None,
     save_to_disk: bool = True,
-    *, write_mr_npz: bool = False
+    *, write_mr_npz: bool = False, disk_backed: bool = False, keep_source: bool = False,
 ) -> Dict[str, Union[bool, str, int, List[str]]]:
     """
     使用 Python 库（pydicom + nibabel）将 DICOM 转换为 NIfTI。
@@ -2091,10 +2132,12 @@ def convert_with_python_libs(
         if not dicom_files:
             return {'success': False, 'error': 'No DICOM files found'}
 
+        if disk_backed and (not save_to_disk or modality != 'CT' or len(dicom_files) <= 1):
+            return {'success': False, 'error': 'Disk-backed conversion requires a multi-file CT stack'}
         if sample_dcm is not None and modality:
             first_dcm = sample_dcm
         else:
-            first_dcm = pydicom.dcmread(dicom_files[0], force=True)
+            first_dcm = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=disk_backed)
             modality = modality or getattr(first_dcm, 'Modality', '')
 
         if modality in ['DR', 'MG', 'DX', 'CR', 'RF']:
@@ -2170,6 +2213,8 @@ def convert_with_python_libs(
                     if (idx + 1) % 10 == 0:
                         logger.info("Converted %d/%d files...", idx + 1, len(dicom_files))
 
+                except MemoryError:
+                    raise
                 except Exception as e:
                     logger.warning("Failed converting file %d (%s): %s", idx + 1, os.path.basename(dcm_file), e)
                     continue
@@ -2208,9 +2253,10 @@ def convert_with_python_libs(
 
         print(f"   ℹ️  {modality} modality: converting entire series to a single NIfTI file")
 
-        if modality == 'CT' and len(dicom_files) == 1:
-            # Read actual current source rather than trusting a caller's sample.
+        if len(dicom_files) == 1:
+            # A cached or header-only sample has no decoded source pixels.
             first_dcm = pydicom.dcmread(dicom_files[0], force=True)
+        if modality == 'CT' and len(dicom_files) == 1:
             error = _ct_source_set_error([first_dcm], 1)
             if error:
                 return {'success': False, 'error': error}
@@ -2339,6 +2385,12 @@ def convert_with_python_libs(
             and hasattr(header, 'Rows') and hasattr(header, 'Columns')
             for _, _, header, _ in slice_info
         ) and len({(entry[2].Rows, entry[2].Columns) for entry in slice_info}) == 1
+        if disk_backed and (not simple_stack or any(
+            str(getattr(entry[2], 'Modality', '')) != 'CT'
+            or int(getattr(entry[2], 'BitsAllocated', 0)) not in (8, 16)
+            for entry in slice_info
+        )):
+            return {'success': False, 'error': 'Unsupported CT layout for disk-backed conversion'}
         if modality == 'CT' or simple_stack:
             shapes = {(int(entry[2].Rows), int(entry[2].Columns)) for entry in slice_info}
             if len(shapes) != 1 or min(next(iter(shapes))) <= 0:
@@ -2355,6 +2407,15 @@ def convert_with_python_libs(
             else:
                 volume = np.empty(shape, dtype=np.float32, order='F')
 
+            planes_per_batch = max(1, 64 * 1024**2 // (shape[0] * shape[1] * 4))
+
+            def release_scratch_pages():
+                if hasattr(scratch_volume._mmap, 'madvise') and hasattr(mmap, 'MADV_DONTNEED'):
+                    try:
+                        scratch_volume._mmap.madvise(mmap.MADV_DONTNEED)
+                    except OSError:
+                        pass  # The mapping and on-disk output are still valid.
+
             for index, (_, filepath, header, _) in enumerate(slice_info):
                 ds = pydicom.dcmread(filepath, force=True)
                 if str(getattr(ds, 'SOPInstanceUID', '')) != str(getattr(header, 'SOPInstanceUID', '')):
@@ -2364,8 +2425,13 @@ def convert_with_python_libs(
                     return {'success': False, 'error': 'Unexpected pixel matrix; original DICOM retained'}
                 volume[:, :, index] = apply_photometric(apply_rescale(plane, ds), ds)
                 del ds, plane
+                if disk_backed and (index + 1) % planes_per_batch == 0:
+                    scratch_volume.flush()
+                    release_scratch_pages()
             if scratch_volume is not None:
                 scratch_volume.flush()
+                if disk_backed:
+                    release_scratch_pages()
             valid_info = slice_info
 
             def slice_loader(index):
@@ -2468,7 +2534,8 @@ def convert_with_python_libs(
                 fd, pending_path = tempfile.mkstemp(suffix='.nii.gz', dir=series_dir)
                 os.close(fd)
                 try:
-                    _write_orientation_image(nifti_img, verified_affine, orientation_check, pending_path)
+                    _write_orientation_image(nifti_img, verified_affine, orientation_check, pending_path,
+                                             release_pages=release_scratch_pages if disk_backed else None)
                     os.replace(pending_path, output_path)
                 finally:
                     if os.path.exists(pending_path):
@@ -2477,10 +2544,11 @@ def convert_with_python_libs(
             client._ensure_metadata_cache(series_dir, series_name, dicom_files, modality)
             client._record_orientation_check(series_dir, orientation_check)
             _record_research_ct(client, modality, output_path, dicom_files)
-            try:
-                _remove_source_dicoms(series_dir, dicom_files)
-            except Exception as exc:
-                return {'success': False, 'error': f'Failed to remove source DICOM after conversion: {exc}'}
+            if not keep_source:
+                try:
+                    _remove_source_dicoms(series_dir, dicom_files)
+                except Exception as exc:
+                    return {'success': False, 'error': f'Failed to remove source DICOM after conversion: {exc}'}
 
             print(f"   ✅ Python libs conversion succeeded: {output_filename} ({len(valid_info)} slices)")
         else:
@@ -2499,6 +2567,12 @@ def convert_with_python_libs(
             result['nifti_img'] = nifti_img
         return result
 
+    except MemoryError:
+        raise
+    except OSError as error:
+        if error.errno == errno.ENOMEM:
+            raise MemoryError('Python conversion could not allocate memory') from error
+        return {'success': False, 'error': str(error)}
     except Exception as e:
         return {'success': False, 'error': str(e)}
     finally:

@@ -1,6 +1,7 @@
 """Recover the 193 web process after repeated local failures under memory pressure."""
 
 from collections import Counter
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,13 @@ MAINTENANCE = Path('/srv/research-cohort/project-web-maintenance.json')
 MIN_FAILURES = 3
 COOLDOWN_SECONDS = 900
 MEMORY_LOG_SECONDS = 120
-MEMORY_STAT_KEYS = {'anon', 'file', 'kernel', 'shmem', 'sock', 'slab', 'kernel_stack', 'pagetables'}
+GIB = 2 ** 30
+CACHE_HEADROOM_BYTES = 7 * GIB
+MAX_RECLAIM_BYTES = 2 * GIB
+RECLAIM_INTERVAL_SECONDS = 30
+MEMORY_STAT_KEYS = {'anon', 'file', 'active_file', 'inactive_file', 'file_dirty',
+                    'file_writeback', 'file_mapped', 'kernel', 'shmem', 'sock', 'slab',
+                    'kernel_stack', 'pagetables'}
 MEMORY_EVENT_KEYS = {'high', 'max', 'oom', 'oom_kill', 'oom_group_kill'}
 PROCESS_KEYS = {'VmRSS', 'VmHWM', 'RssAnon', 'RssFile', 'VmSwap'}
 QUEUE_STAGE_TERMS = (
@@ -135,6 +142,43 @@ def should_log_memory(snapshot, previous, pid, responsive, now):
     return any(v > previous.get('memory_events', {}).get(k, 0) for k, v in snapshot['memory_events'].items())
 
 
+def reclaim_budget(snapshot, queue):
+    """Restore conversion headroom when clean file cache is charging the Web cgroup."""
+    if not queue or queue['running'] <= 0:
+        return 0
+    usage = snapshot['service_bytes']
+    if not all(usage.get(k, 0) > 0 for k in ('current', 'high', 'max')):
+        return 0
+    stat = snapshot['memory_stat_bytes']
+    required = {'file', 'inactive_file', 'file_dirty', 'file_writeback', 'file_mapped', 'shmem'}
+    if required - stat.keys() or snapshot['psi_avg10'].get('full', 100) >= 1:
+        return 0
+    dirty = stat['file_dirty'] + stat['file_writeback']
+    if dirty >= GIB // 2:
+        return 0
+    protected = dirty + stat['file_mapped'] + stat['shmem']
+    clean_file = max(0, stat['file'] - protected)
+    cold_credit = max(0, min(stat['file'], stat['inactive_file']) - protected)
+    limit = min(usage['high'], usage['max'])
+    headroom = limit - usage['current'] + cold_credit
+    target = min(CACHE_HEADROOM_BYTES, limit // 2 + 2 * GIB)
+    # Require a material contribution from file cache. Let the existing
+    # memory gate handle sustained anonymous allocations or missing evidence.
+    if clean_file < 2 * GIB or target - headroom < GIB // 2:
+        return 0
+    return min(target - headroom, clean_file, MAX_RECLAIM_BYTES)
+
+
+def reclaim_file_cache(request_bytes):
+    """Ask the kernel for bounded file reclaim in this unit only."""
+    try:
+        (CGROUP / 'memory.reclaim').write_text(f'{request_bytes} swappiness=0\n', encoding='ascii')
+    except OSError as exc:
+        # EAGAIN can follow a partial reclaim. The next sample uses actual usage.
+        return 'partial' if exc.errno == errno.EAGAIN else f'error_{exc.errno}'
+    return 'ok'
+
+
 def stalled_in_reclaim():
     try:
         current = int((CGROUP / 'memory.current').read_text())
@@ -197,6 +241,21 @@ def main():
         last_queue = {'at': now, **queue}
     snapshot = memory_snapshot(pid)
     value.update(last_queue=last_queue, memory_log_at=state.get('memory_log_at', 0), memory_events=snapshot['memory_events'])
+    last_reclaim = state.get('last_reclaim_at')
+    value['last_reclaim_at'] = last_reclaim
+    if pid and (last_reclaim is None or now - last_reclaim >= RECLAIM_INTERVAL_SECONDS):
+        requested = reclaim_budget(snapshot, queue)
+        if requested and active_pid() == pid and not maintenance_active():
+            result = reclaim_file_cache(requested)
+            value['last_reclaim_at'] = time.monotonic()
+            after = memory_snapshot(pid)
+            print('WEB_FILE_CACHE_RECLAIM ' + json.dumps({
+                'pid': pid, 'requested_bytes': requested, 'result': result,
+                'current_before': snapshot['service_bytes']['current'],
+                'current_after': after['service_bytes'].get('current'),
+                'file_before': snapshot['memory_stat_bytes']['file'],
+                'file_after': after['memory_stat_bytes'].get('file'),
+            }, separators=(',', ':')), flush=True)
     if pid or state.get('pid') or 'memory_log_at' not in state or now - value['memory_log_at'] >= MEMORY_LOG_SECONDS:
         if should_log_memory(snapshot, state, pid, responsive, now):
             queue_age = None

@@ -1,5 +1,7 @@
 2026-12-13，[217 自动按需取图](H217_POOLED_DISPATCH_20261213.md)的控制程序、签发和接收差异、隔离测试及技能在 `deploy/research_export/control/pool/`。客户端跟随修复位于 `src/research_export/cohort_fetch.py` 和 `test/test_follow_state_resilience.py`。
 
+2026-12-23，三源 Web 发布的统一批准、受保护准备与执行器源码见 deploy/project_ops/h211_web_release/，使用说明见下文。 [三端发布与审批](H211_THREE_SOURCE_WEB_RELEASE_20261223.md)
+
 2026-12-13，`src/research_export/fetch.py` 和 `test/test_research_manifest.py` 定义已签收清单的核验与只读查询。[历史交付](H217_BREAST_MANIFEST_READBACK_20261213.md)
 
 ## 217 研究交付（2026-12-13）

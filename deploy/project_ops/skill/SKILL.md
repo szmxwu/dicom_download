@@ -17,6 +17,12 @@ The H217 `.env` is a development-only loopback profile. Real institutional confi
 
 A requested production update is one release for H193 (`192.0.0.193`), A800 (`172.21.0.27`), and H136 (`172.17.250.136`). Freeze the same tested H217 source snapshot for all three. Record the candidate, affected components, and each host's activation and health separately. Roll out per host so the other download sources remain available. Verify the running version and affected service health. For active research batches, also check progress or new receipts. Report a pending or blocked host explicitly until all three are confirmed. If a component already matches the release, verify its live version and skip the restart.
 
+### Unified three-host Web release (2026-12-23)
+
+A Web-only update with an unchanged independent research worker now enters one H211 human approval automatically. Stage the H193 frozen Web package, submit the identical A800 archive and the H136 dedicated Web package plus the three existing request JSON files through inbox211. Use the same source commit and the actual candidate/baseline/manifest hashes, and list the precise changed runtime files. See the H217 project document at /home/research-dev/work/python/dicom_download/docs/H211_THREE_SOURCE_WEB_RELEASE_20261223.md for the three-source approval and file schema. Do not send arbitrary shell commands for execution.
+
+H211 detects the three requests and displays “更新三台影像下载服务器” at http://127.0.0.1:8789/. One approval starts a durable per-host Web update. H211 sends dicom-web-release-progress-S.json, dicom193-grant-S.json (also the original dicom193-grant.json name), and the three *-web-release-result-S.json files to the outbox, where S is the source commit's first 8 characters. Use inbox211 list/get and verify all three APPLIED. A received grant, approval completion, or STAGED is only an intermediate state. An already applied H193 release must not be deployed again. A NEEDS_REVIEW return identifies a failed intake check; correct the exact candidate or report the scope conflict. The following per-host steps are fallback or separate research-worker maintenance procedures.
+
 ### H193
 
 1. Change and test the local source. `dicom193 stage --component web` uploads a deterministic frozen source package and returns its release and changes. It excludes credentials, clinical runtime directories, offline wheels and the controller itself. Use `--component research` only for `src/research_export/*.py`, whose installed H193 worker includes root authority.

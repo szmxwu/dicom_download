@@ -392,6 +392,8 @@ def extract_dicom_metadata(
                                 # Update SampleFileName to first converted filename for 3D series
                                 if converted_files:
                                     cached_records[0]['SampleFileName'] = _build_converted_filename(accession_number, converted_files[0])
+                    except MemoryError:
+                        raise
                     except Exception as e:
                         print(f"     ⚠️  QC failed for {series_folder}, but preserving cached tags: {e}")
                         # Still add the records without QC info
@@ -406,6 +408,8 @@ def extract_dicom_metadata(
                     logger.info(f"[META] Added {len(cached_records)} cached records for {series_folder}")
                     continue
                     
+                except MemoryError:
+                    raise
                 except Exception as e:
                     logger.error(f"[META] Failed to load cache for {series_folder}: {e}")
                     print(f"     ⚠️  Failed to load cache for {series_folder}: {e}")
@@ -629,6 +633,8 @@ def extract_dicom_metadata(
                     pass
                 all_metadata.append(metadata)
 
+        except MemoryError:
+            raise
         except Exception as e:
             logger.error(f"     ❌ Failed processing series: {e}")
             continue
@@ -716,6 +722,8 @@ def extract_dicom_metadata(
         append_mr_cleaned_sheet(df, output_excel)
         return output_excel
 
+    except MemoryError:
+        raise
     except Exception as e:
         logger.error(f"❌ Failed saving Excel file: {e}")
         import traceback

@@ -1,0 +1,102 @@
+--- a/adapters.py
++++ b/adapters.py
+@@ -78,3 +78,6 @@
+ 
+ from parser_release_adapter import ParserRelease
+ ADAPTERS["corpus_parser_release"]=SafeAdapter(ParserRelease())
++
++from dicom_web_release import DicomWebRelease
++ADAPTERS["dicom_web_release"]=SafeAdapter(DicomWebRelease())
+--- a/collector.py
++++ b/collector.py
+@@ -301,6 +301,10 @@
+      rejected['state']='REJECTION_REPORTED'
+     except Exception:pass
+    atomic(record,rejected);errors.append({'kind':'COLLECTOR','cohort_id':None,'reason':'INPUT_VALIDATION_FAILED'})
++ try:
++  from dicom_web_release_intake import tick as dicom_web_intake
++  dicom_web_intake(client)
++ except Exception:errors.append({'kind':'COLLECTOR','cohort_id':None,'reason':'RECONCILE_REQUIRED'})
+  try:maintain_fixed_plan(client)
+  except Exception:errors.append({'kind':'COLLECTOR','cohort_id':None,'reason':'RECONCILE_REQUIRED'})
+  quarantines={}
+--- a/web.py
++++ b/web.py
+@@ -232,6 +232,8 @@
+  const v={title:'项目操作申请',action:'请求执行一项项目操作。当前没有可读的任务说明，请先核对技术详情。',effect:'这项操作的具体影响尚未确认，建议先核对再决定。',origin:'由本机审批台账登记；原始发起身份未单独记录。',button:'允许这项申请',scope:[]};
+  if(row.kind==='corpus_parser_release'){
+   v.title='发布报告工作台的解析器改进';v.action='217的语料库项目希望上线“备份不再暂停解析”的已审核版本。';v.effect='批准后后台安全排空并重新启动本项目解析器；保留原临床结果、缓存和备份，不修改其他GPU服务。上线后仍须观察真实解析与恢复验收。';v.origin='217的radiology-corpus-db项目；候选已在可信211审核并在A800做过无GPU预检。';v.button='允许发布已审核版本';v.scope.push('涉及'+amount(s.changed_modules,'个控制模块')+'；冻结临床代码定向回归'+amount(s.cpu_tests,'项'));
++ }else if(row.kind==='dicom_web_release'){
++  v.title='更新三台影像下载服务器';v.action='217 的 dicom_download 项目申请上线 Web 更新（版本 '+s.commit+'）。';v.effect='批准后依次更新 193、A800、136 的 5005 Web 服务。仅在本机队列和研究导入允许时切换，保留现有研究任务、配置和回执。';v.origin='217 的同一份冻结生产候选，已核对三份包的摘要、运行文件和现役基线。';v.button='批准三机更新';v.scope.push('变更 '+amount(s.changed_modules,'个运行文件')+'；项目报告 '+amount(s.reported_tests,'项测试通过')+'；211 实测 '+amount(s.verified_tests,'项专项测试')+'。');for(const purpose of s.purpose||[])v.scope.push(purpose);
+  }else if(row.kind==='dicom_register'){
+   v.title='登记研究影像下载';v.action='项目希望为'+amount(s.cases,'项检查')+'建立受限下载权限，供217获取研究影像。';v.effect='允许后登记固定清单和来源，并向217交付下载权限；不会直接启动训练，也不代表全部影像已经下载完成。';v.origin='217项目的下载申请，经文件投递区提交到本机。';v.button='允许登记下载';
+   v.origin='由 217 提交。项目名称由申请方填写，请确认与实际课题和清单一致。';
+@@ -265,7 +267,7 @@
+ function retired(row){return row.retirement&&['SUPERSEDED_INCIDENT_NO_OPERATION','AUTOMATIC_CASE_DISPOSITION'].includes(row.retirement.reason)}
+ function scopeOverlap(row){return row.kind==='dicom_register'&&row.state==='FAILED'&&row.result?.error==='DICOM_CASE_SCOPE_OVERLAP'}
+ function awaitingDownloadReceipt(row){return row.kind==='dicom_register'&&row.state==='UNCERTAIN'&&row.result?.error==='DICOM_AWAITING_TARGET_ACK'}
+-function bucket(row){if(awaitingDownloadReceipt(row))return row.expired?'todo':'executing';if(row.deployment)return row.deployment.state==='EXPIRED'?'history':'executing';if(retired(row)||scopeOverlap(row))return 'history';if(['FAILED','UNCERTAIN'].includes(row.state))return 'todo';if(row.state==='PENDING')return row.expired?'history':'todo';if(['APPROVED','EXECUTING'].includes(row.state))return 'executing';if(['SUCCEEDED','DENIED'].includes(row.state))return 'history';return 'todo'}
++function bucket(row){if(awaitingDownloadReceipt(row))return row.expired?'todo':'executing';if(row.deployment)return ['EXPIRED','APPLIED'].includes(row.deployment.state)?'history':row.kind==='dicom_web_release'&&row.deployment.state==='FAILED_NEEDS_REVIEW'?'todo':'executing';if(retired(row)||scopeOverlap(row))return 'history';if(['FAILED','UNCERTAIN'].includes(row.state))return 'todo';if(row.state==='PENDING')return row.expired?'history':'todo';if(['APPROVED','EXECUTING'].includes(row.state))return 'executing';if(['SUCCEEDED','DENIED'].includes(row.state))return 'history';return 'todo'}
+ function canResume(row){return row.kind==='dicom_register'&&row.state==='UNCERTAIN'&&!row.expired&&!retired(row)&&!awaitingDownloadReceipt(row)&&['root','pi','human_web'].includes(row.actor)}
+ function resultText(row){
+  const r=row.result||{};
+@@ -285,6 +287,7 @@
+  if(row.state==='APPROVED')return '你的决定已登记，正在等待控制服务执行。';
+  if(row.state==='EXECUTING')return '控制服务正在执行这项申请，尚未确认结果。';
+  if(row.state!=='SUCCEEDED')return '';
++ if(row.kind==='dicom_web_release')return '已提交三机后台升级，实际结果随部署回执更新。';
+  if(row.kind==='corpus_parser_release')return '已提交后台升级。此处表示审批和任务提交完成，不代表生产切换或长期验收已完成；项目可通过投递区读取部署结果。';
+  if(row.kind==='dicom_register'&&row.summary?.dispatch==='pool-v1')return '调度范围已批准。下方显示各批次合计的双端签收进度。';
+  if(row.kind==='dicom_register')return '下载权限登记完成。影像是否下载完成，请查看下方运行进度。';
+@@ -315,7 +318,7 @@
+ }
+ function requestCard(row){
+  const v=describe(row),group=bucket(row),card=node('article',undefined,'card'+(group==='todo'?(['FAILED','UNCERTAIN'].includes(row.state)?' problem':' needs'):''));card.dataset.request=row.id;
+- const head=node('div',undefined,'card-head');head.append(node('h3',v.title));const deploymentNames={RETRY_WAIT:'等待管理通道恢复',RUNNING:'部署执行中',DEPLOYED_POSTCHECK_PENDING:'已切换，待实际验收',FAILED_NEEDS_REVIEW:'部署受阻，正在核对',OUTCOME_UNCERTAIN:'正在核对远端结果',EXPIRED:'发布窗口已到期'};const label=row.deployment?(deploymentNames[row.deployment.state]||'部署状态待核实'):retired(row)?'旧申请已归档':awaitingDownloadReceipt(row)&&!row.expired?'等待217签名回执':scopeOverlap(row)?'清单有重复，未登记':row.state==='PENDING'&&row.expired?'申请已过期':stateNames[row.state]||'需要核对状态';head.append(node('span',label,'badge'+(retired(row)||awaitingDownloadReceipt(row)&&!row.expired?'':row.state==='PENDING'&&!row.expired?' warn':['FAILED','UNCERTAIN'].includes(row.state)?' danger':row.state==='SUCCEEDED'?' good':'')));card.append(head);
++ const head=node('div',undefined,'card-head');head.append(node('h3',v.title));const deploymentNames={APPLIED:'三机发布成功',RETRY_WAIT:'等待管理通道恢复',RUNNING:'部署执行中',DEPLOYED_POSTCHECK_PENDING:'已切换，待实际验收',FAILED_NEEDS_REVIEW:'部署受阻，正在核对',OUTCOME_UNCERTAIN:'正在核对远端结果',EXPIRED:'发布窗口已到期'};const label=row.deployment?(deploymentNames[row.deployment.state]||'部署状态待核实'):retired(row)?'旧申请已归档':awaitingDownloadReceipt(row)&&!row.expired?'等待217签名回执':scopeOverlap(row)?'清单有重复，未登记':row.state==='PENDING'&&row.expired?'申请已过期':stateNames[row.state]||'需要核对状态';head.append(node('span',label,'badge'+(retired(row)||awaitingDownloadReceipt(row)&&!row.expired?'':row.state==='PENDING'&&!row.expired?' warn':['FAILED','UNCERTAIN'].includes(row.state)?' danger':row.state==='SUCCEEDED'?' good':'')));card.append(head);
+  card.append(node('p',project((row.summary||{}).project)+' · 发起时间（本机收到）：'+date(row.created),'meta'),node('p',v.action,'purpose'));
+  const info=node('dl');field(info,'任务来源',v.origin);if(v.scope.length)field(info,'涉及范围',v.scope.join('；'));field(info,'允许后会做什么',v.effect);field(info,'申请有效期至',date(row.expires));card.append(info);
+  const outcome=resultText(row);if(outcome)card.append(node('p',outcome,'note'+(group==='todo'&&['FAILED','UNCERTAIN'].includes(row.state)?' error':'')));
+@@ -513,6 +516,13 @@
+ '''
+ 
+ 
++def annotate_release_deployment(row):
++    if row.get('kind')=='dicom_web_release':
++        value=read_parser_deployments(Path('/var/lib/research-approval-public/dicom-web-deployments.json')).get(row.get('summary',{}).get('stage'))
++        return {**row,'deployment':value} if value else row
++    return annotate_parser_deployment(row,read_parser_deployments())
++
++
+ class ApprovalHTTPServer(http.server.ThreadingHTTPServer):
+     daemon_threads=True
+     request_queue_size=16
+@@ -602,7 +612,7 @@
+                 self._headers(200,body,'text/html; charset=utf-8',nonce=nonce);return
+             if self.path=='/api/requests':
+                 value=self.server.client.call({'op':'list'});retirements=read_retirements(self.server.retirements_path)
+-                self._json(200,{**value,'requests':[annotate_parser_deployment(annotate_retirement(row,retirements),read_parser_deployments()) for row in value['requests']]});return
++                self._json(200,{**value,'requests':[annotate_release_deployment(annotate_retirement(row,retirements)) for row in value['requests']]});return
+             if self.path=='/api/maintenance':self._json(200,self.server.client.call({'op':'maintenance-list'}));return
+             if self.path=='/api/status':self._json(200,self.server.client.call({'op':'status'}));return
+             if self.path=='/api/training-intents':
+@@ -617,7 +627,7 @@
+             if self.path=='/api/runtime':self._json(200,read_runtime(self.server.runtime_path,now=self.server.clock()));return
+             if self.path.startswith('/api/requests/'):
+                 rid=self.path[len('/api/requests/'):];row=self.server.client.call({'op':'show','id':rid})
+-                self._json(200,annotate_parser_deployment(annotate_retirement(row,read_retirements(self.server.retirements_path)),read_parser_deployments()));return
++                self._json(200,annotate_release_deployment(annotate_retirement(row,read_retirements(self.server.retirements_path))));return
+             self._json(404,{'error':'NOT_FOUND'})
+         except Denied as e:self._json(400,{'error':str(e)})
+         except Exception:self._json(503,{'error':'LOCAL_BROKER_UNAVAILABLE'})
+--- a/parser_status.py
++++ b/parser_status.py
+@@ -8,7 +8,7 @@
+ import stat
+ import subprocess
+ 
+-STATES={'RUNNING','RETRY_WAIT','DEPLOYED_POSTCHECK_PENDING','FAILED_NEEDS_REVIEW','OUTCOME_UNCERTAIN','EXPIRED'}
++STATES={'RUNNING','RETRY_WAIT','DEPLOYED_POSTCHECK_PENDING','FAILED_NEEDS_REVIEW','OUTCOME_UNCERTAIN','EXPIRED','APPLIED'}
+ PUBLIC=Path('/var/lib/research-approval-public/parser-deployments.json')
+ 
+ 

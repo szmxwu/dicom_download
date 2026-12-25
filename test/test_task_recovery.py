@@ -31,6 +31,21 @@ def test_linux_monitor_cpu_times_do_not_double_count_guest():
     assert read() == (233, 120)
 
 
+def test_retrieval_badge_requires_a_finished_plan_with_accounted_failures():
+    notice = load_app_function('_retrieval_notice', {})
+    result = {'success': False, 'error': 'PACS retrieval incomplete (7/9 verified, 0 unattempted): C-MOVE 0xCC00',
+              'retrieval': {'total_series': 9, 'completed_series': 7, 'unattempted_series': 0},
+              'retrieval_errors': [{'position': 1}, {'position': 4}]}
+    assert notice(result) == {'verified': 7, 'total': 9}
+    result['retrieval']['unattempted_series'] = 1
+    assert notice(result) is None
+    result['retrieval']['unattempted_series'] = 0
+    result['retrieval_errors'][1]['position'] = 1
+    assert notice(result) is None
+    result['error'] = 'No safe memory budget for the workflow'
+    assert notice(result) is None
+
+
 @pytest.mark.parametrize(('after', 'expect'), [((1100, 970), 30.0), ((1100, 1000), 0.0), ((1000, 900), None)])
 def test_linux_monitor_uses_cpu_deltas_including_zero(after, expect):
     namespace = {'sys': SimpleNamespace(platform='linux'), 'time': SimpleNamespace(sleep=Mock()),

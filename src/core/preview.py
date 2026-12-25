@@ -1542,6 +1542,8 @@ def _generate_3d_triplane_preview(
         Image.fromarray(triplane).save(preview_path)
         return preview_path
 
+    except MemoryError:
+        raise
     except Exception as e:
         print(f"❌ Error generating 3D triplane preview: {str(e)}")
         return None
@@ -1694,6 +1696,9 @@ def generate_series_preview(
                     sanitize_folder_name=sanitize_folder_name
                 )
                 return record_preview(preview_file, preview_path, before)
-            
+
+    except MemoryError:
+        logger.error('[MEMORY] event=allocation_failed stage=preview reason=runtime_memory_error')
+        raise
     except Exception:
         return None

@@ -169,3 +169,18 @@ WSL 安装 `eventlet==0.41.4` 后，`python -m pytest test/ -q -rs --tb=short --
 回退前同样要排空队列并核对导入。193 通过项目通道在批准期限内回滚 Web，控制器原件另存于 `/var/backups/dicom193-project-ops-20261213-2c6a7a2f0359`。A800 在 `~/dicom_download/backups/pacs-<补丁摘要>/` 保留原文件与清单。136 使用签名 Web 渠道。只恢复已核对的代码，保留临床数据和账本。
 
 本机脱敏摘要和候选清单位于 `test/output/h193_release_cmove_20261213/rc2/`。两组限量复测已确认这批必取实例仍无法补回。历史交付的复核范围见[旧包清单](PACS_RETRIEVAL_COMPLETENESS_20261213.md)。
+
+## 2026-12-25 193 再次出现 `7/8 verified`
+
+只读核对 193 生产 `app.log` 与 `app.log.1`。按持有全局 C-MOVE 锁的取图轮次去重，只统计负责取图的 unified 模块的终态行，排除 Web、任务和异常堆栈的重复输出。运行版本的 `unified.py` 和 `retrieval.py` 摘要与本地一致。时间为北京时间，未补取病例或重启服务。
+
+| `7/8 verified` 终态 | 取图轮次 | 不同检查 | 日志证据 |
+|---|---:|---:|---|
+| 00:05–08:59 下载中止 | 41 | 11 | `InterruptedError` 后 2 秒内出现 `Workflow stopped before delivery: No safe memory budget` |
+| 10:24–17:06 明确 DIMSE 失败 | 24 | 6 | 两次 SERIES `0xCC00`，IMAGE 补取在 Study Root 和 Patient Root 同样失败 |
+
+六项白天检查各执行四次，五项反复失败的 DICOM Series Number 为 101，一项为 100。队列计划中的位置可变，单按序列号不足以判定衍生类型。24 次均为 `0 unattempted`。两种查询模型的 IMAGE 查询足以生成补取清单，随后 PACS 返回 `0xCC00` 且 IMAGE 响应报告 1 个失败 SOP。四次 MOVE 的接收诊断均无到达 193 接收器的 DICOM 回传关联、无新增实例、无本地接收错误。`Cxxx` 是 DICOM 实现细分的取图失败范围，具体 PACS 内部原因需要同一秒的归档日志。 [DICOM PS3.4 C.4.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part04/sect_C.4.2.html)
+
+17:05:36 前一个检查的 8 个序列全部校验通过。失败组两次 SERIES 响应分别在 17:05:36.964、17:05:37.146，IMAGE 失败在 17:05:38.964、17:05:39.099。失败后本检查还有 7 个序列通过校验，紧接的下一检查在 17:06:52 验完全部 7 个序列。管理员可以先按这个 3 秒窗对照 PACS 的 C-MOVE 对象选择、归档读取和子操作日志。193 的应用层记录无法区分 PACS 未启动回连与回连未到达接收器，两者需要 PACS 日志或同步连接取证。
+
+另有一项检查三次出现 `6/8`。序列 202 每轮的两次 MOVE 都收到 160 个独立实例，SERIES C-FIND 声明 166，接收过滤、重复与本地错误均为零。同一项检查的另一序列 101 持续返回 `0xCC00`。序列 202 的后续取证需只读核对 IMAGE UID 集合与 SERIES 计数，判断是查询计数漂移还是缺失对象。原有完整性门禁继续阻止不完整交付。

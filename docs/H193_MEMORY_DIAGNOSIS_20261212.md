@@ -119,3 +119,29 @@
 19:20:50，连续三次确认队列为空、无待取结果，停止原 Web 容器并确认旧进程退出。在同一容器启动后约 2.35 秒队列可用。实测 `cpu.max=1600000 100000`、`memory.max=68719476736`、`memory.swap.max=0`。线上 3 份合成 CT 同时运行，3 份 ZIP 与 96 张切片逐层像素和校验通过。研究 worker、网关和登记进程保持不变。未额外提交真实 PACS 取图任务。
 
 **回退。** 原限额与并发值见 A800 的 `~/dicom_download/backups/web-limits-20261212T105143Z/before.json`。先确认 Web 空闲、研究端没有待取结果，停稳 Web 后按记录恢复三个并发参数和 Docker 限额，再启动并核对 `/api/queue/status`。只恢复相关键，保留其他运行配置。
+
+## 2026-12-25 193 文件缓存复发与在线扩容
+
+193 上 `/api/queue/status` 可用，三个槽位都在运行。cgroup 约 10.0 GiB，文件页约 9.26 GiB，其中活跃文件页 8.39 GiB，匿名内存约 0.37 GiB。宿主机仍有约 36.8 GiB 可用，PSI full avg10 与 cgroup OOM 均为零。12 月 24 日起的应用日志出现 816 条预算超时相关消息，其中包括重复记录。应用当时只得到约 0.68–0.89 GiB 服务组余量，达不到体素估算与 2 GiB 安全余量之和。旧看门狗的 HTTP 失联条件未触发。
+
+两次向 `dicom193-managed.service` 的 `memory.reclaim` 请求回收 2 GiB 文件缓存，用量约由 10.0 GiB 降至 6.0 GiB，匿名内存基本不变。主机总内存约 49.5 GiB，近两天 3,531 次看门狗采样的最低 `MemAvailable` 为 34.8 GiB。在原进程带着三个在途任务的情况下，将软限从 10 GiB 提至 24 GiB、硬限从 12 GiB 提至 28 GiB。4 CPU 配额、3 个任务槽位和应用内的 2 GiB 安全余量继续有效。
+
+现有看门狗每 30 秒检查一次。服务有在途任务、文件页统计齐全、PSI full avg10 小于 1%、脏页与回写合计低于 0.5 GiB 时才考虑回收。估算干净文件页至少 2 GiB，且计入非活跃文件页抵扣后预算距回收阈值仍差至少 0.5 GiB 时，单次请求最多 2 GiB。193 的阈值为 7 GiB，仅控制何时回收缓存。`swappiness=0` 将请求限定为文件页。内核可返回 `EAGAIN` 表示未达请求量，下一次以实测用量重新判断。[Linux cgroup v2 指南](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
+
+生产权限验证在与看门狗相同的沙箱条件下回收了约 64 MiB 文件页，OOM 计数均为零。定时器已启用，`dicom193-memory-watchdog.service` 最近退出码为 0。09:07 至 09:12，任务历史新增 4 个完成且登记有 ZIP 的自然任务，生产 `app.log` 未见新的预算超时消息。主进程 PID 保持 2280485，`NRestarts=0`。此次验收使用线上只读业务统计，未主动向 PACS 发起取图。全量 `python -m pytest test/ -q --tb=short --disable-warnings` 通过 1,343 项，PACS 地址指向本机测试回环。
+
+现有限额由 `systemctl set-property dicom193-managed.service MemoryHigh=24G MemoryMax=28G` 持久化，`systemctl show` 的 `EffectiveMemoryHigh`、`EffectiveMemoryMax` 与 cgroup 文件均已复核。排查时查看 `journalctl -u dicom193-memory-watchdog.service --grep 'WEB_MEMORY_SAMPLE|WEB_FILE_CACHE_RECLAIM'`，结合队列进度、`memory.events` 增量和应用预算超时日志。旧脚本、unit 和现场限额备份在 193 的 `/var/backups/dicom193-memory-20261225`。恢复旧限额前先确认队列已清空且服务组低于旧软限。
+
+## 2026-12-25 大序列独占和逐层写盘
+
+在 193 的 24 GiB 有效限额下，按峰值估算达到 6 GiB 的重处理会先等待已有重处理退出。大作业等待时暂缓新加入的小作业，避免连续小作业占满槽位。正常下载、队列并发和 2 GiB 转换余量继续有效。对于大型同矩阵、多文件、单帧、单通道 8/16 位 CT，使用磁盘映射分层解码和方向校验，保留既有磁盘余量检查。每约 64 MiB 刷新映射，有系统支持时提示内核释放进程映射页。NPZ 经临时 NIfTI 分层归一化，成功后清理源 DICOM 与中间 NIfTI。MR 和增强多帧沿用既有转换算法，可独占运行，单序列估算超过限额仍会记录并拒绝。
+
+生产排查可在 `app.log` 搜索 `[MEMORY] event=` 并按 `operation` 合并记录。`waiting` 标明等待独占、槽位或预算，`admitted` 记录恢复准入，`rejected` 区分服务硬约束与持续压力，`allocation_failed` 记录运行中的内存异常。字段包含处理阶段、估算 GiB、宿主机可用量、服务组有效余量、已预留量、活跃数，以及可用的文件数、帧数、最大单帧像素数和 cgroup 计数。`child_killed` 记载退出信号和 OOM 计数前后值。内存专用日志使用随机操作号，不输出路径、检查号或 UID。
+
+`512×512×512` 的合成 CT 两种 NIfTI 路径完整体素字节摘要与仿射一致。原生 2.16 秒，逐层写盘 7.74 秒。逐层写盘 Python 进程 RSS 峰值 237.7 MiB，早期仅使用映射但不释放进程映射页的对照为 652.2 MiB。RSS 与 cgroup 记账范围不同。单帧 CT 的 NIfTI 与 NPZ 回归分别检查所有体素、方向、源清理和 NPZ 中间文件清理。
+
+同一合成序列在独立无网络 cgroup 通过直接调用转换器复验。关闭交换，软限 400 MiB、硬限 480 MiB。逐层转换用时 7.78 秒，cgroup 峰值 402 MiB，硬限和 OOM 计数均为零，体素摘要和仿射一致。此实验专门验证执行路径，日常准入仍使用生产预算。
+
+最终 `python -m pytest test/ -q --tb=short --disable-warnings` 有 1,351 项通过，研究网关撤销测试的一项 TLS 读取超时。该测试两个参数单独重跑均通过。
+
+193 冻结版本 `52a4f88176824b871d33b8f0ffe2bb1f8f11d788fe530a9d99985c9cdff880f9` 经 H211 签名。17:47:31 队列和两套研究账本的待导入结果均为零，提交发布后旧进程 2280485 退出，新 PID 791954 于 17:47:34 启动。17:47:38 控制器回执 `SUCCEEDED` / `APPLIED`，7 个运行文件摘要一致。研究派单已恢复。至 17:48:39，Web 接到 4 个自然请求，其中 1 个完成并登记 ZIP。已观察到转换等待槽位与重新准入的新内存日志。生效软限、硬限分别为 24、28 GiB，线上验收时 OOM 和 `NRestarts` 均为零。

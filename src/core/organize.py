@@ -5,6 +5,8 @@ DICOM 文件组织模块
 提供 DICOM 文件的整理、分类和组织功能，支持按序列（Series）组织文件。
 """
 
+from contextlib import nullcontext
+
 import logging
 import os
 import shutil
@@ -89,6 +91,8 @@ def _convert_series(client, series_path, series_folder, output_format, **kwargs)
         if result and result.get('success'):
             return None
         error = (result or {}).get('error') or 'No successful conversion result'
+    except MemoryError:
+        raise
     except Exception as exc:
         error = str(exc) or type(exc).__name__
     error = str(error)
@@ -101,7 +105,8 @@ def organize_dicom_files(
     extract_dir: str,
     organized_dir: Optional[str] = None,
     output_format: str = 'nifti',
-    min_series_files: Optional[int] = None
+    min_series_files: Optional[int] = None,
+    *, memory_slot=None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     组织 DICOM 文件并按序列分类
@@ -189,39 +194,43 @@ def organize_dicom_files(
                 logger.info('Excluded uploaded series below file minimum')
                 continue
 
-            processed_files += len(dicom_files)
-            sample_dcm = None
-            modality = ''
-            try:
-                import pydicom
-                sample_dcm = pydicom.dcmread(dicom_files[0], force=True)
-                modality = str(getattr(sample_dcm, 'Modality', ''))
-            except Exception:
+            slot, disk_backed = (memory_slot(series_path, output_format)
+                                 if memory_slot else (nullcontext(), False))
+            with slot:
+                processed_files += len(dicom_files)
+                sample_dcm = None
                 modality = ''
+                try:
+                    import pydicom
+                    sample_dcm = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
+                    modality = str(getattr(sample_dcm, 'Modality', ''))
+                except Exception:
+                    modality = ''
 
-            # 缓存序列元数据
-            client._cache_metadata_for_series(
-                series_path, series_folder, dicom_files, modality
-            )
-            client._write_minimal_cache(
-                series_path,
-                series_folder,
-                modality,
-                sample_dcm=sample_dcm,
-                file_count=len(dicom_files)
-            )
-            series_info[series_folder] = {
-                'path': series_path,
-                'file_count': len(dicom_files),
-                'files': dicom_files
-            }
+                # 缓存序列元数据
+                client._cache_metadata_for_series(
+                    series_path, series_folder, dicom_files, modality
+                )
+                client._write_minimal_cache(
+                    series_path,
+                    series_folder,
+                    modality,
+                    sample_dcm=sample_dcm,
+                    file_count=len(dicom_files)
+                )
+                series_info[series_folder] = {
+                    'path': series_path,
+                    'file_count': len(dicom_files),
+                    'files': dicom_files
+                }
 
-            # D24: failed series stay in series_info with their error so the
-            # task-level decision sees them; their raw DICOM is NOT delivered
-            # (privacy: _accept_series_results drops the files before packaging).
-            series_info[series_folder]['conversion_error'] = _convert_series(
-                client, series_path, series_folder, output_format
-            )
+                # D24: failed series stay in series_info with their error so the
+                # task-level decision sees them; their raw DICOM is NOT delivered
+                # (privacy: _accept_series_results drops the files before packaging).
+                series_info[series_folder]['conversion_error'] = _convert_series(
+                    client, series_path, series_folder, output_format,
+                    **({'disk_backed': True} if disk_backed else {}),
+                )
 
     print(f"✅ DICOM organization complete! Processed {processed_files} files")
 
@@ -237,7 +246,8 @@ def process_single_series(
     organized_dir: str,
     output_format: str = 'nifti',
     use_cached_metadata: bool = True,  # P3: 优先使用缓存的元数据
-    min_series_files: Optional[int] = None  # 最小文件数验证
+    min_series_files: Optional[int] = None,
+    *, disk_backed=False,
 ) -> Optional[Dict[str, Any]]:
     """
     处理单个序列目录并移动到组织目录
@@ -399,7 +409,7 @@ def process_single_series(
         # 如果没有缓存的模态信息，重新读取样本文件
         if not modality:
             try:
-                sample_dcm = pydicom.dcmread(dicom_files[0], force=True)
+                sample_dcm = pydicom.dcmread(dicom_files[0], force=True, stop_before_pixels=True)
                 modality = str(getattr(sample_dcm, 'Modality', ''))
             except Exception:
                 modality = ''
@@ -434,7 +444,8 @@ def process_single_series(
         # 执行格式转换（传入已扫描的 dicom_files 和 sample_dcm/modality，避免重复 I/O）
         conversion_error = _convert_series(
             client, series_path, series_folder, output_format,
-            dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality
+            dicom_files=dicom_files, sample_dcm=sample_dcm, modality=modality,
+            **({'disk_backed': True} if disk_backed else {}),
         )
         # P0: 原地处理 - 不再移动到 organized 子目录
         # 文件已经在正确的位置，直接返回原路径

@@ -12,6 +12,60 @@ from . import cohort_delivery as delivery
 from . import source_contract,case_budget_policy,batch_pipeline,direct_site,source_pool,ct_capture_bridge
 logger=logging.getLogger('DICOMApp')
 
+# Only explicit machine codes may cross the existing cohort status boundary.
+INCIDENT_DETAILS = {
+ 'SOURCE_VERSION_OR_SIZE': '来源未提供有效的归档版本或大小，或归档超过本批限制。',
+ 'SOURCE_VERSION_CHANGED': '来源归档版本已变化，无法核对原下载。',
+ 'SOURCE_ZIP_METADATA': '来源 ZIP 目录无效或不完整。',
+ 'SOURCE_ZIP_METADATA_LIMIT': '来源 ZIP 目录超过读取限制。',
+ 'SOURCE_RANGE_IDENTITY': '断点读取返回的归档范围或版本不符。',
+ 'SOURCE_ARCHIVE_IDENTITY': '来源归档与已登记的下载版本不符。',
+ 'ARCHIVE_ENTRY_LIMIT': '来源归档条目超限或存在重名。',
+ 'ARCHIVE_BYTE_LIMIT': '来源归档展开后超过本批限制。',
+ 'ARCHIVE_PATH': '来源归档包含不受支持的文件路径。',
+ 'ARCHIVE_SIZE': '来源归档成员的实际大小不符。',
+ 'SOURCE_VOLUME_POLICY_UNAVAILABLE': '来源 Web 未提供当前取图所需的卷格式能力。',
+ 'SOURCE_CONTRACT_NO_IMAGE': '已接收的来源归档中没有符合发布契约的影像。',
+ 'SOURCE_CONTRACT_FORMAT': '来源归档含发布契约不支持的文件格式。',
+ 'SOURCE_FORMAT_VALIDATION_REJECTED': '来源影像未通过格式质控，未记录更细的可公开原因。',
+ 'constant_nifti': 'NIfTI 体素恒定，未通过影像格式质控。',
+ 'unsupported_nifti_pixel_type': 'NIfTI 像素类型不受支持。',
+ 'required_mr_volume_missing': '仍有影像未通过质控，且保留部分缺少必需的 MR 主卷。',
+ 'truncated_nifti': 'NIfTI 体素载荷不完整。',
+ 'nonfinite_nifti': 'NIfTI 含有非有限体素值。',
+ 'format_decode_rejected': '来源影像解码失败。',
+ 'SOURCE_RESULT_MISSING': '来源任务结果或归档已不可读，无法再确认更细的原因。',
+ 'SOURCE_TASK_CANCELLED': '来源已取消该取图任务。',
+ 'REVIEW_REQUIRED': '此检查仍缺符合发布条件的审核记录。',
+ 'SOURCE_OR_REVIEW_REJECTED': '历史记录未保留可区分来源和审核失败的细分类。',
+}
+SOURCE_DETAIL = frozenset(k for k in INCIDENT_DETAILS if k.startswith(('SOURCE_', 'ARCHIVE_'))) - {
+ 'SOURCE_RESULT_MISSING', 'SOURCE_TASK_CANCELLED', 'SOURCE_OR_REVIEW_REJECTED',
+}
+FORMAT_DETAIL = frozenset(k for k in INCIDENT_DETAILS if k.islower())
+INCIDENT_PHASES = {'PENDING', 'SUBMITTING', 'ACQUIRING', 'VERIFYING', 'PUBLISHING'}
+
+
+def incident_detail(row, reason):
+    phase = row.get('resume_state', row.get('state'))
+    public_phase = phase if phase in INCIDENT_PHASES else 'UNKNOWN'
+    code = reason
+    if reason == 'SOURCE_OR_REVIEW_REJECTED':
+        code = next((row[field] for field in ('source_rejection_code', 'retained_source_error')
+                     if row.get(field) in SOURCE_DETAIL), reason)
+    elif reason == 'SOURCE_FORMAT_VALIDATION_REJECTED':
+        code = row.get('format_rejection_code', reason)
+        if code not in FORMAT_DETAIL:
+            code = reason
+    elif reason == 'SOURCE_TASK_FAILED':
+        source_code = row.get('source_failure_code')
+        if source_code in FAILURE_MESSAGES and source_code != reason and row.get('source_task_id') and row.get('source_failure_for_task') == row['source_task_id']:
+            code = source_code
+        elif row.get('source_terminal_status') in {'missing', 'cancelled'}:
+            code = {'missing': 'SOURCE_RESULT_MISSING', 'cancelled': 'SOURCE_TASK_CANCELLED'}[row['source_terminal_status']]
+    message = INCIDENT_DETAILS.get(code) or FAILURE_MESSAGES.get(code)
+    return {'phase': public_phase, 'code': code, 'message': message} if message else {'phase': public_phase}
+
 class CohortWorker:
  def __init__(self,config,source=None,root_owned=True,*,recover=True):
   self.c=config;self.root=Path(config['state']);self.root_owned=root_owned;self.ledger=CohortLedger(self.root/'cohorts.sqlite',recover=recover);self.source=source;self.sources={};self.last_processed=None;self.status_lock=threading.Lock();self.ingest_lock=threading.RLock();self.input_reservation_lock=threading.RLock();self.phase_pool=None;self.phase_futures={};self.phase_last={};self.phase_profiles={}
@@ -91,8 +145,10 @@ class CohortWorker:
   value['incidents']=[{'case_id':r['case_id'],'state':r['state'],'reason':r.get('contract_error') if r.get('contract_error') in source_contract.ERRORS else r.get('reason') if r.get('reason') in incident_reasons else 'SOURCE_OR_REVIEW_REJECTED','requires_action':not closed_failure(r),'scheduling_window_released':r['state']=='HOLD' and r['case_id'] not in occupied_holds,'quarantined_by_operator':r.get('quarantined_by_operator') is True} for r in rows if r['state']=='HOLD' or r.get('reason') in {'CLINICAL_QUEUE_BUSY','CAPACITY','COHORT_BUDGET'}][:64]
   by_case={r['case_id']:r for r in rows}
   for incident in value['incidents']:
+   row=by_case[incident['case_id']]
+   incident['diagnostic']=incident_detail(row,incident['reason'])
    if incident['reason']!='SOURCE_TASK_FAILED':continue
-   row=by_case[incident['case_id']];code=row.get('source_failure_code','SOURCE_TASK_FAILED')
+   code=row.get('source_failure_code','SOURCE_TASK_FAILED')
    if code not in FAILURE_MESSAGES:code='SOURCE_TASK_FAILED'
    used=row.get('channel_retries',0);used=used if type(used)is int and 0<=used<=3 else 3
    incident.update(source_failure_code=code,message=FAILURE_MESSAGES[code],automatic_retries_used=used,automatic_retry_limit=3,retry_exhausted=used>=3)
@@ -315,11 +371,17 @@ class CohortWorker:
     row.update(reason=code,source_retry_at=time.time()+5);self.ledger.update(cid,row);return
    if code=='CAPACITY' and row.get('resource_wait_approved'):row.update(reason='CAPACITY');self.ledger.update(cid,row);return
    row['resume_state']=row['state']
+   row.pop('source_rejection_code',None)
+   if code in SOURCE_DETAIL:
+    row['source_rejection_code']=code
    row.update(state='HOLD',reason=code if code in {'REVIEW_REQUIRED','CLINICAL_QUEUE_BUSY','CAPACITY','COHORT_BUDGET','RECONCILE_REQUIRED','SOURCE_TASK_FAILED'}|source_contract.ERRORS|case_budget_policy.ERRORS|INVALID_REMOTE_FORMAT else 'SOURCE_OR_REVIEW_REJECTED');self.ledger.update(cid,row)
   except (Rejected,OutputLimit) as error:
    self.failure_record(path,error)
    if authorization is not None:
     capacity_wait=str(error) in {'publication_capacity','publication_capacity_reserve'}
+    row.pop('format_rejection_code',None)
+    if str(error) in FORMAT_DETAIL:
+     row['format_rejection_code']=str(error)
     reason='CAPACITY' if capacity_wait else 'SOURCE_FORMAT_VALIDATION_REJECTED'
     row.update(state='HOLD',reason=reason,resume_state='VERIFYING');self.ledger.update(cid,row)
     atomic(path/'source-contract-incident.json',{'cohort_id':cid,'case_id':row['case_id'],'contract_id':authorization.contract_id,'source_manifest_sha256':row.get('source_manifest_sha256'),'reason':reason,'exception_type':type(error).__name__,'created_at':int(time.time())})

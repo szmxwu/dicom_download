@@ -2,6 +2,7 @@
 
 All fixtures are synthetic; no PACS or patient data is involved.
 """
+import logging
 import os
 import threading
 import time
@@ -12,7 +13,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
-from src.core import preview, qc
+from src.core import convert, preview, qc
 from src.utils import memory
 
 
@@ -229,7 +230,8 @@ def reset_memory_gate(monkeypatch):
     monkeypatch.setattr(memory, '_heavy_slots', threading.BoundedSemaphore(2))
     monkeypatch.setattr(memory, '_heavy_active', 0)
     monkeypatch.setattr(memory, '_heavy_reserved_gb', 0.0)
-    monkeypatch.setattr(memory, '_last_pressure_log', 0.0)
+    monkeypatch.setattr(memory, '_exclusive_active', False)
+    monkeypatch.setattr(memory, '_exclusive_waiters', 0)
     monkeypatch.setattr(memory, '_PRESSURE_RETRY_SEC', 0.01)
     monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: None)
     monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: None)
@@ -521,3 +523,157 @@ def test_pipeline_budget_failure_never_returns_partial_success(tmp_path, monkeyp
         client, 'synthetic', str(tmp_path), auto_metadata=False)
     assert not result['success'] and 'budget' in result['error']
     assert client.memory_cancel_check is None
+
+
+def test_large_reservation_drains_workers_and_blocks_new_small_work(reset_memory_gate, monkeypatch, caplog):
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 40.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 22.0)
+    monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: 24.0)
+    observed = []
+    release = threading.Event()
+    holding = threading.Event()
+    waiting = threading.Event()
+    original = memory.time.sleep
+
+    def sleep(seconds):
+        if memory._exclusive_waiters:
+            waiting.set()
+        original(seconds)
+
+    monkeypatch.setattr(memory.time, 'sleep', sleep)
+
+    def large():
+        with memory.heavy_processing_slot(8, stage='conversion'):
+            observed.append(('large', memory._heavy_active))
+            holding.set()
+            release.wait(2)
+
+    def small():
+        with memory.heavy_processing_slot(1):
+            observed.append(('small', memory._heavy_active))
+
+    with caplog.at_level(logging.INFO, logger='DICOMApp'):
+        with memory.heavy_processing_slot(1):
+            big = threading.Thread(target=large, daemon=True)
+            big.start()
+            assert waiting.wait(2)
+            little = threading.Thread(target=small, daemon=True)
+            little.start()
+            assert observed == []
+        assert holding.wait(2)
+        assert observed == [('large', 1)]
+        release.set()
+        big.join(2)
+        little.join(2)
+    assert observed == [('large', 1), ('small', 1)]
+    assert memory._exclusive_waiters == 0
+    assert 'event=admitted stage=conversion' in caplog.text
+
+
+def test_runtime_memory_error_has_stage_and_dimensions(reset_memory_gate, monkeypatch, caplog):
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 40.0)
+    sizing = memory.SeriesMemory(10, files=50, frames=100, max_frame_pixels=262144)
+    with pytest.raises(MemoryError):
+        with memory.heavy_processing_slot(4, stage='conversion_and_preview', series=sizing, disk_backed=True):
+            raise MemoryError('sensitive input path')
+    assert 'event=allocation_failed stage=conversion_and_preview' in caplog.text
+    assert 'mode=disk_backed' in caplog.text
+    assert 'files=50 frames=100 max_frame_pixels=262144' in caplog.text
+    assert 'sensitive input path' not in caplog.text
+    assert not memory._exclusive_active
+
+
+@pytest.mark.parametrize('fmt', ['nifti', 'npz'])
+def test_large_ct_uses_disk_backed_writer_and_keeps_geometry(tmp_path, monkeypatch, fmt):
+    from dotenv import load_dotenv
+    from src.client import unified
+    from test_cta_geometry_regression import datasets
+    from pydicom.uid import generate_uid
+
+    source = tmp_path / '001_synthetic_ct'
+    source.mkdir()
+    records = datasets(12)
+    study, series, frame = generate_uid(), generate_uid(), generate_uid()
+    for i, ds in enumerate(records):
+        ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.FrameOfReferenceUID = study, series, frame
+        ds.SOPInstanceUID = generate_uid()
+        ds.save_as(source / f'{i:03}.dcm')
+    sizes = memory.estimate_series_memory(source)
+    assert sizes.files == sizes.frames == len(records)
+    assert sizes.ct_plane_gib is not None
+    monkeypatch.setattr(unified, 'estimate_series_memory',
+                        lambda path: memory.SeriesMemory(26, sizes.files, sizes.frames,
+                                                        sizes.max_frame_pixels, sizes.ct_plane_gib))
+    monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: 24.0)
+    monkeypatch.setattr(unified, 'get_cgroup_limit_gb', lambda: 24.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 7.0)
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 24.0)
+    monkeypatch.setattr(convert, 'convert_with_dcm2niix', lambda *a, **k: pytest.fail('native whole volume'))
+    load_dotenv()
+    client = unified.DICOMDownloadClient()
+    client._download_low_watermark_gb = 0
+    result = client._process_single_series(str(source), source.name, output_format=fmt)
+    assert not result['conversion_error']
+    assert not list(source.glob('*.dcm'))
+    affine, ordered = convert.build_dicom_truth_affine(records)
+    expected = np.stack([ds.pixel_array for ds in ordered], axis=2)
+    canonical = nib.as_closest_canonical(nib.Nifti1Image(expected, affine))
+    nii = list(source.glob('*.nii.gz'))
+    if fmt == 'nifti':
+        img = nib.load(nii[0])
+        np.testing.assert_allclose(img.affine, canonical.affine, atol=1e-4)
+        np.testing.assert_array_equal(np.asanyarray(img.dataobj), np.asanyarray(canonical.dataobj))
+    else:
+        assert not nii
+        expected_npz = np.transpose(np.flip(np.asanyarray(canonical.dataobj), axis=(0, 1, 2)), (2, 1, 0))
+        with np.load(next(source.glob('*.npz'))) as archive:
+            np.testing.assert_array_equal(archive['data'], expected_npz)
+
+
+def test_cancelled_large_waiter_releases_priority(reset_memory_gate, monkeypatch):
+    monkeypatch.setattr(memory, 'get_available_memory_gb', lambda: 40.0)
+    monkeypatch.setattr(memory, 'get_cgroup_headroom_gb', lambda: 22.0)
+    monkeypatch.setattr(memory, 'get_cgroup_limit_gb', lambda: 24.0)
+    cancelled = threading.Event()
+    waiting = threading.Event()
+    finished = threading.Event()
+    original = memory.time.sleep
+
+    def sleep(seconds):
+        waiting.set()
+        original(seconds)
+
+    monkeypatch.setattr(memory.time, 'sleep', sleep)
+
+    def worker():
+        try:
+            with memory.heavy_processing_slot(8, cancel_check=cancelled.is_set):
+                pytest.fail('cancelled worker entered')
+        except InterruptedError:
+            finished.set()
+
+    with memory.heavy_processing_slot(1):
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        assert waiting.wait(2)
+        cancelled.set()
+        assert finished.wait(2)
+        thread.join(2)
+        with memory.heavy_processing_slot(1):
+            assert memory._heavy_active == 2
+    assert memory._exclusive_waiters == 0
+
+
+@pytest.mark.parametrize('oom_delta', [0, 1])
+def test_dcm2niix_sigkill_reports_cgroup_oom_counters(tmp_path, monkeypatch, caplog, oom_delta):
+    counts = iter(({'oom_kill': 2}, {'oom_kill': 2 + oom_delta}))
+    monkeypatch.setattr(convert, 'cgroup_memory_events', lambda: next(counts))
+    monkeypatch.setattr(convert, '_run_subprocess_with_timeout',
+                        lambda *a, **k: SimpleNamespace(returncode=-9, stderr=''))
+    if oom_delta:
+        with pytest.raises(MemoryError, match='recorded an OOM kill'):
+            convert._native_attempt(['dcm2niix', '-o', str(tmp_path)], tmp_path)
+    else:
+        result, files = convert._native_attempt(['dcm2niix', '-o', str(tmp_path)], tmp_path)
+        assert result.returncode == -9 and not files
+    assert f'cgroup_oom_kill_before=2 cgroup_oom_kill_after={2 + oom_delta}' in caplog.text

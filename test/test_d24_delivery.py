@@ -295,6 +295,7 @@ def test_real_web_task_delivers_or_fails(workflow, mode, outcome, tmp_path):
         get_cache_dir=lambda *a: str(tmp_path / 'unused-cache'), cache_exists=lambda *a: False,
         save_to_cache=noop, run_cpu_bound=lambda fn, *a, **k: fn(*a, **k),
         create_result_zip=package, _record_task_completion=noop, check_and_cleanup_results=noop)
+    load_web_handler('_retrieval_notice', namespace)
     handler = load_web_handler('process_upload_task' if mode == 'upload' else 'process_single_task', namespace)
     handler(task)
     if outcome != 'mixed':

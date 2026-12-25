@@ -864,6 +864,27 @@ _periodic_cleanup_thread.start()
 # 启动即异步检查缓存容量和磁盘空闲，尽早解除下载背压，不在 hub 上同步删除。
 enforce_cache_limit(os.path.join(app.config['RESULT_FOLDER'], CACHE_DIR_NAME))
 
+def _retrieval_notice(result):
+    """Describe verified series for a finished retrieval plan."""
+    if (not isinstance(result, dict) or result.get('success')
+            or not str(result.get('error', '')).startswith('PACS retrieval incomplete (')):
+        return None
+    stats = result.get('retrieval')
+    errors = result.get('retrieval_errors')
+    if not isinstance(stats, dict) or not isinstance(errors, list):
+        return None
+    total = stats.get('total_series')
+    verified = stats.get('completed_series')
+    if (type(total) is not int or type(verified) is not int or not 0 <= verified < total
+            or stats.get('unattempted_series') != 0 or len(errors) != total - verified):
+        return None
+    positions = {item.get('position') for item in errors if isinstance(item, dict)
+                 and type(item.get('position')) is int and 1 <= item['position'] <= total}
+    if len(positions) != len(errors):
+        return None
+    return {'verified': verified, 'total': total}
+
+
 class ProcessingTask:
     """处理任务类 - 修复版"""
     def __init__(self, task_id, task_type, parameters):
@@ -945,6 +966,7 @@ class ProcessingTask:
                 'status': self.status,
                 'progress': self.progress,
                 'current_step': self.current_step,
+                'retrieval_notice': _retrieval_notice(self.result) if self.status == 'failed' else None,
                 'logs': self.logs[-100:],  # 发送最新100条日志，确保前端能看到完整历史
                 'logs_total': len(self.logs)  # 全量条数，供前端做窗口对齐的增量渲染
             })
@@ -1331,6 +1353,7 @@ def get_task_status(task_id):
         'logs_total': len(task.logs),
         'result': task.result,
         'error': task.error,
+        'retrieval_notice': _retrieval_notice(task.result) if task.status == 'failed' else None,
         # 实际处理时长（不含排队等待）；排队中为 null
         'duration': task.get_duration(),
         'queue_wait': task.get_queue_wait()
@@ -1867,6 +1890,7 @@ def get_system_monitoring():
                     'status': task.status,
                     'accession_number': accession_number,
                     'error_summary': error_summary,
+                    'retrieval_notice': _retrieval_notice(task.result) if task.status == 'failed' else None,
                     'end_time': task.end_time,
                     # 实际处理时长，不含排队等待；排队中就被取消/失败的为 None
                     'elapsed_seconds': round(task.get_duration(), 1) if task.get_duration() is not None else None
@@ -2363,7 +2387,10 @@ def process_single_task(task):
                 error_msg = results.get('error', 'Unknown error during process') if results else \
                     'No files received from PACS (accession may not exist in PACS, or images unavailable)'
                 task.result = results  # Preserve structured conversion errors on failure.
-                task.add_log(f'Process failed: {error_msg}', 'error')
+                notice = _retrieval_notice(results)
+                partial = notice is not None and notice['verified'] > 0
+                task.add_log(error_msg if partial else f'Process failed: {error_msg}',
+                             'warning' if partial else 'error')
                 task.error = error_msg
                 task.update_status('failed')
                 
@@ -2547,7 +2574,11 @@ def process_batch_task(task):
                 if not result or not result.get('success'):
                     result = result or {'error': 'PACS retrieval incomplete'}
                     result.update(accession_number=accno, success=False)
-                    task.add_log(f"{accno}: {result.get('error')}", 'error')
+                    notice = _retrieval_notice(result)
+                    if notice is not None:
+                        result['retrieval_notice'] = notice
+                    task.add_log(f"{accno}: {result.get('error')}",
+                                 'warning' if notice and notice['verified'] > 0 else 'error')
                     results.append(result)
                     check_and_cleanup_results()
                     continue

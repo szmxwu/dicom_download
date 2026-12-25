@@ -723,7 +723,8 @@ def web(pacs, tmp_path, monkeypatch):
     )
     source = Path(__file__).resolve().parents[1] / 'src/web/app.py'
     handlers = [node for node in ast.parse(source.read_text(encoding='utf-8')).body
-                if isinstance(node, ast.FunctionDef) and node.name in ('process_single_task', 'process_batch_task')]
+                if isinstance(node, ast.FunctionDef) and node.name in
+                ('_retrieval_notice', 'process_single_task', 'process_batch_task')]
     exec(compile(ast.Module(body=handlers, type_ignores=[]), str(source), 'exec'), scope)
 
     def invoke(studies, key='initial', **options):
@@ -732,8 +733,15 @@ def web(pacs, tmp_path, monkeypatch):
         task = SimpleNamespace(task_id=key, parameters=params, status=None, result=None, error=None, logs=[],
                                get_duration=lambda: 1, is_cancelled=lambda: False, check_cancellation=noop)
         task.update_status = lambda state, *args: setattr(task, 'status', state)
-        task.add_log = lambda msg, *args: task.logs.append(msg)
+        task.log_levels = {}
+
+        def add_log(message, level='info'):
+            task.logs.append(message)
+            task.log_levels[message] = level
+
+        task.add_log = add_log
         scope['process_batch_task' if batch else 'process_single_task'](task)
+        task.retrieval_notice = scope['_retrieval_notice'](task.result)
         return task
 
     return invoke
@@ -743,6 +751,8 @@ def test_web_single_only_queries_once_and_cannot_publish_short_study(web, pacs, 
     pacs.failed.add('BAD')
     task = web('BAD')
     assert task.status == 'failed' and '0xCC00' in task.error
+    assert task.retrieval_notice == {'verified': 1, 'total': 2}
+    assert task.log_levels[task.error] == 'warning'
     assert task.result['retrieval_errors'][0]['position'] == 2
     assert not list(tmp_path.rglob('*.zip')) and not list(tmp_path.rglob('retrieval.json'))
     assert pacs.queries == ['STUDY', 'SERIES', 'IMAGE']
@@ -771,6 +781,7 @@ def test_web_rejects_26_of_27_after_zero_counter_series_and_failed_image(web, pa
     pacs.behavior = move
     task = web('SYNTHETIC')
     assert task.status == 'failed' and '26/27' in task.error
+    assert task.retrieval_notice == {'verified': 26, 'total': 27}
     assert pacs.moves == [(1, 'SERIES'), (1, 'SERIES'), (1, 'IMAGE')] + [
         (i, 'SERIES') for i in range(2, 28)]
     stats = task.result['retrieval']
@@ -791,6 +802,8 @@ def test_batch_publishes_only_complete_studies_and_reuses_the_right_archive(web,
     task = web(['A', 'BAD', 'B', 'A'])
     assert task.status == 'completed', task.error
     assert (task.result['total_processed'], task.result['total_failed']) == (2, 1)
+    failed, = [r for r in task.result['batch_results'] if not r.get('success')]
+    assert failed['retrieval_notice'] == {'verified': 1, 'total': 2}
     with zipfile.ZipFile(task.result['result_zip']) as archive:
         assert archive.testzip() is None
         assert {n.split('/')[0] for n in archive.namelist()} == {'A', 'B'}
@@ -815,6 +828,20 @@ def test_batch_total_failure_has_no_zip(web, pacs, tmp_path):
     pacs.failed.update(('A', 'B'))
     task = web(['A', 'B'])
     assert task.status == 'failed' and task.result['total_failed'] == 2
+    assert all(r['retrieval_notice'] == {'verified': 1, 'total': 2}
+               for r in task.result['batch_results'])
+    assert not list(tmp_path.rglob('*.zip'))
+
+
+def test_web_all_series_retrieval_failed_remains_an_error(web, pacs, tmp_path):
+    def fail_all(*args):
+        yield status(0xCC00)
+
+    pacs.behavior = fail_all
+    task = web('SYNTHETIC')
+    assert task.status == 'failed'
+    assert task.retrieval_notice == {'verified': 0, 'total': 2}
+    assert task.log_levels[f'Process failed: {task.error}'] == 'error'
     assert not list(tmp_path.rglob('*.zip'))
 
 

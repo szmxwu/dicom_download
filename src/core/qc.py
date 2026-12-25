@@ -743,6 +743,8 @@ def assess_image_quality_from_array(
             metrics=metrics
         )
         
+    except MemoryError:
+        raise
     except Exception as e:
         return ImageQualityResult(
             is_low_quality=True,
@@ -1113,6 +1115,8 @@ def assess_converted_file_quality(
         
         return result
         
+    except MemoryError:
+        raise
     except Exception as e:
         return ImageQualityResult(
             is_low_quality=True,
@@ -1238,6 +1242,8 @@ def assess_series_quality_converted(
                     'reasons': result.reasons.copy(),
                     'metrics': result.metrics
                 })
+            except MemoryError:
+                raise
             except Exception as e:
                 file_results.append({
                     'file_index': idx,
@@ -1314,6 +1320,8 @@ def assess_series_quality_converted(
             'fixed_grayscale_count': fixed_grayscale_count
         }
         
+    except MemoryError:
+        raise
     except Exception as e:
         return {
             'low_quality': 1,
