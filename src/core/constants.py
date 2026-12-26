@@ -306,7 +306,7 @@ def get_filter_rules_fingerprint():
         # 旧版首个实例决定全组且可能在 C-MOVE 断线后缓存不完整检查。
         # v2 also applies the existing MR policy to corroborated IMAGE metadata
         # during CC00 repair. Those results are never used as a cache source.
-        'instance_receive_filter': 3,
+        'instance_receive_filter': 4,
         'roles': _ROLE_PATTERNS,
         'explicit_markers': [_AUX_CHINESE.pattern, _CLINICAL_MAP.pattern, _NEW_SERIES.pattern],
         'plane_tolerance': MR_PLANE_TOLERANCE_DEG,

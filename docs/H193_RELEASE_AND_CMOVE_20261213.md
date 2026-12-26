@@ -220,3 +220,9 @@ WSL 安装 `eventlet==0.41.4` 后，`python -m pytest test/ -q -rs --tb=short --
 193 有 174 次中止附近记录到内存预算告警，合计有 140 个序列未尝试。193 另有同一检查 4 次把 7 张、14 张的两组归为单一空间层位，发生在其它序列传输失败的任务中，两组本身通过传输核验。12 月 26 日对这两组只读 IMAGE C-FIND，组成分别为 3 张原始 CT 加 4 张 Secondary Capture，以及 7 张原始 CT 加 7 张 Secondary Capture。接收日志判定各组剩余原始 CT 只有一个层位，IMAGE 查询未带空间坐标供独立重算。三源均未在取图不完整任务中观察到 `mixed_acquisition_groups`。其它仅有过滤计数的历史条目缺少逐实例原因。新日志会按有限原因和数量记录 C-STORE 策略排除。
 
 修正规则仅适用于常规单帧 CT。保留同一坐标系、像素间距、像素轴及重建参数一致，且每个层位恰有一张、层中心能拟合连续三维网格的序列。若存在声明的层间距，须与位置吻合。实例齐全仍由接收先核验，转换仍校验整卷的尺寸和方向。MR、多期、多能量及重叠、跳层、拼接偏移不会由这条例外放行。接收日志记录保留的层数，规则指纹更新使旧缓存失配。缓存也拒收仍有采集编号排除的结果。重新提交须创建新任务，并将结果写到新的客户端输出目录，避免批量客户端跳过已完成记录或合并旧文件。
+
+## 2026-12-26 CT 查询实例数与实收数量不一致
+
+193 12:40–12:42 的生产日志中，一项检查两组原始轴位 CT 分别实收 320 个，旧代码均报 `expected=324 stored=320 filtered=0 duplicates=0 errors=0`。另一项检查原始轴位 CT 对应 166 与 160。旧代码在 C-MOVE 成功后，将实收数和 SERIES C-FIND 的可选字段 `NumberOfSeriesRelatedInstances` 比对。只读 IMAGE C-FIND 分别枚举到 324、324 和 166 个不同的 SOP UID，PACS 索引未提供逐张空间位置。这些记录证实查询与实际回传有差异，无法从旧日志确定未回传对象的层位或实收卷的首尾范围。[DICOM 查询字段](https://dicom.nema.org/medical/dicom/current/output/chtml/part04/sect_C.6.html) · [C-MOVE 子操作计数](https://dicom.nema.org/medical/dicom/current/output/chtml/part04/sect_C.4.2.html)
+
+普通单帧 CT 在两次成功 C-MOVE 返回同一组实例、实收头证明单一规则网格时，按实收层数交付。若转换无法验证卷形状和方向，该组仍按转换失败剔除。ZIP 内 `retrieval-warning.json` 并列记录查询数、实收数及省略的序列位置，结果不进入缓存。普通科研任务与 Web、API 一样按组交付成功结果，原有衍生和混杂筛选继续执行。

@@ -222,6 +222,8 @@ class Received:
     evidence: VolumeEvidence = field(default_factory=VolumeEvidence)
     exclusion: str = ''
     packed_volume: bool = False
+    check_ct_grid: bool = False
+    ct_count_discrepancy: tuple | None = None
 
     def verify(self, expected, index=None):
         seen = self.stored | self.filtered | self.index_excluded
@@ -304,7 +306,10 @@ class StoreReceiver:
         else:
             path = os.path.join(received.folder, sop + '.dcm')
             received.size += _save(ds, path, len(received.stored) % 10 == 0, self.critical_gb)
-            if self.research:
+            if (received.check_ct_grid and not self.exclude_derived
+                    and instance_exclusion(ds, self.keywords, research=True)):
+                received.check_ct_grid = False
+            if self.research or received.check_ct_grid:
                 received.evidence.add(ds)
             received.packed_volume |= is_packed_volume(ds)
             received.stored.add(sop)

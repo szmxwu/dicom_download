@@ -145,6 +145,7 @@ class DownloadStats:
     failed_series: int = 0
     filtered_series: int = 0
     volume_exclusions: Dict[str, int] = field(default_factory=dict)
+    ct_count_discrepancies: List[Dict] = field(default_factory=list)
     stored_instances: int = 0
     filtered_instances: int = 0
     index_excluded_instances: int = 0
@@ -165,6 +166,7 @@ class DownloadStats:
             'failed_series': self.failed_series,
             'filtered_series': self.filtered_series,
             'volume_exclusions': dict(self.volume_exclusions),
+            'ct_count_discrepancies': list(self.ct_count_discrepancies),
             'stored_instances': self.stored_instances,
             'filtered_instances': self.filtered_instances,
             'index_excluded_instances': self.index_excluded_instances,
@@ -773,6 +775,8 @@ class DICOMDownloadClient:
         index = None
         timeout = self._get_series_cmove_timeout(series)
         cancel = self.memory_cancel_check
+        check_ct_grid = (count > 0 and str(series.get('Modality', '')).strip().upper() == 'CT'
+                         and not getattr(self, 'research_ct_capture', None))
 
         def association(fresh=False, repair=False):
             if cancel and cancel():
@@ -792,11 +796,12 @@ class DICOMDownloadClient:
         # Never delete or merge a previous attempt or a pre-existing study directory.
         # Each attempt owns its private staging area until verification has passed.
         empty_cc00 = True
+        first_ct_sops = None
         for attempt in range(2):
             if attempt:
                 self.download_stats.retried_series += 1
             stage = tempfile.mkdtemp(prefix='.receiving-', dir=output_path)
-            received = Received(stage)
+            received = Received(stage, check_ct_grid=check_ct_grid)
             try:
                 try:
                     assoc = association(fresh=bool(attempt))
@@ -804,7 +809,18 @@ class DICOMDownloadClient:
                         index = instance_index(assoc, series)
                         count = len(index)
                     move(move_identifier(series))
-                    received.verify(count, index)
+                    actual = len(received.stored)
+                    # StoreReceiver.move already requires a successful final
+                    # response and reconciles sub-operation counters if supplied.
+                    count_only_ct = (received.check_ct_grid and actual and actual != count
+                                     and not received.filtered and not received.duplicates)
+                    if count_only_ct and attempt == 0:
+                        first_ct_sops = frozenset(received.stored)
+                    if (attempt and count_only_ct and received.stored == first_ct_sops
+                            and run_cpu_bound(received.evidence.is_continuous_ct_volume)):
+                        received.ct_count_discrepancy = (count, actual)
+                    else:
+                        received.verify(count, index)
                 except InterruptedError:
                     raise
                 except Exception as exc:
@@ -876,8 +892,8 @@ class DICOMDownloadClient:
                                 received.patient_root_instances)
 
                 if receiver.research and received.stored:
-                    # Validate transport first. A missing instance must fail retrieval,
-                    # never be explained away as an excluded, heterogeneous series.
+                    # Assess eligibility after transport or the corroborated
+                    # CT count exception has verified this attempt.
                     received.exclusion = run_cpu_bound(received.evidence.exclusion)
                     if received.exclusion:
                         received.filtered.update(received.stored)
@@ -895,7 +911,7 @@ class DICOMDownloadClient:
     def download_study(self, accession_number, output_dir=".", custom_folder_name=None,
                        on_series_downloaded=None, modality_filter=None, min_series_files=None,
                        exclude_derived=True, derived_keywords=None, series_metadata=None, *,
-                       allow_partial_retrieval=False):
+                       allow_partial_retrieval=True):
         """Return verified series after the plan has finished."""
         self.download_stats = stats = DownloadStats()
         self._retrieval_error = None
@@ -984,6 +1000,13 @@ class DICOMDownloadClient:
                         logger.info('Research volume excluded at series %d (%s)', i, reason)
                     if received.filter_reasons:
                         logger.info('Rejected C-STORE objects at verified series %d: %s', i, received.filter_reasons)
+                    if received.ct_count_discrepancy:
+                        indexed, actual = received.ct_count_discrepancy
+                        stats.ct_count_discrepancies.append({
+                            'position': i, 'pacs_series_instances': indexed, 'received_instances': actual,
+                        })
+                        logger.warning('Verified continuous CT at series %d with PACS count discrepancy: '
+                                       'SERIES index=%d stored after successful C-MOVE=%d', i, indexed, actual)
                     files = len(received.stored)
                     stats.index_excluded_instances += len(received.index_excluded)
                     if received.index_excluded and not received.stored and not received.filtered:
@@ -1040,9 +1063,8 @@ class DICOMDownloadClient:
         stats.unattempted_series = stats.total_series - attempted
         stats.failed_series = stats.total_series - stats.completed_series
         if stats.failed_series or self._retrieval_error:
-            allow_partial = (allow_partial_retrieval and not self._retrieval_error
+            allow_partial = ((allow_partial_retrieval or receiver.research) and not self._retrieval_error
                              and not receiver.disk_full and self._retrieved_folders
-                             and not getattr(self, 'research_volumes', False)
                              and not getattr(self, 'research_ct_capture', None)
                              and not (cancel and cancel())
                              and retrieval_counts(stats.get_summary(), stats.errors))
@@ -2002,7 +2024,7 @@ class DICOMDownloadClient:
                                 keep_zip=True, keep_extracted=False, output_format='nifti',
                                 parallel_pipeline=True, modality_filter=None, min_series_files=None,
                                 exclude_derived=True, derived_keywords=None, series_metadata=None, *,
-                                allow_partial_retrieval=False):
+                                allow_partial_retrieval=True):
         """完整的工作流程：下载 -> 整理 -> 转换 -> 提取元数据
 
         Args:
@@ -2094,7 +2116,7 @@ class DICOMDownloadClient:
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
                     derived_keywords=derived_keywords, series_metadata=series_metadata,
-                    **({'allow_partial_retrieval': True} if allow_partial_retrieval else {}),
+                    allow_partial_retrieval=allow_partial_retrieval,
                 )
                 download_dir_holder['path'] = download_path
             except Exception as e:
@@ -2200,7 +2222,7 @@ class DICOMDownloadClient:
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
                 derived_keywords=derived_keywords, series_metadata=series_metadata,
-                **({'allow_partial_retrieval': True} if allow_partial_retrieval else {}),
+                allow_partial_retrieval=allow_partial_retrieval,
             )
 
         if not download_dir or _stopping():

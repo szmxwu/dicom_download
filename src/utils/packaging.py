@@ -92,11 +92,16 @@ def _validate_study(archive, allowed, summary, output_format, dropped, partial_e
             raise ValueError('Intermediate NIfTI in NPZ study')
     if not present or present != allowed.difference(dropped):
         raise ValueError('Missing or unexpected series output before packaging')
-    if partial:
-        archive.writestr('retrieval-warning.json', json.dumps({
-            'complete': False, **partial,
-            'omitted_series_positions': sorted(item['position'] for item in partial_errors),
-        }, indent=2))
+    discrepancies = summary.get('ct_count_discrepancies')
+    if partial or discrepancies:
+        note = {
+            'complete': False,
+            **(partial or {'verified': summary['completed_series'], 'total': summary['total_series']}),
+            'omitted_series_positions': sorted(item['position'] for item in partial_errors or ()),
+        }
+        if discrepancies:
+            note['ct_count_discrepancies'] = discrepancies
+        archive.writestr('retrieval-warning.json', json.dumps(note, indent=2))
 
 
 def create_result_zip(

@@ -1141,8 +1141,9 @@ def _find_reusable_single_task(accession_number, options, *, capture_identity=No
         params = task.parameters or {}
         if params.get('accession_number') != accession_number:
             continue
-        if (options.get('allow_partial_retrieval') is True) != (
-                (params.get('options') or {}).get('allow_partial_retrieval') is True):
+        if (not options.get('research_volumes') and capture_identity is None
+                and (options.get('allow_partial_retrieval') is not False) !=
+                ((params.get('options') or {}).get('allow_partial_retrieval') is not False)):
             continue
         task_cache_dir = get_cache_dir(
             app.config['RESULT_FOLDER'], accession_number, params.get('options') or {}
@@ -2295,7 +2296,7 @@ def process_single_task(task):
                 min_series_files=min_series_files,
                 exclude_derived=exclude_derived,
                 derived_keywords=derived_keywords, series_metadata=series_metadata,
-                **({'allow_partial_retrieval': True} if options.get('allow_partial_retrieval') is True else {}),
+                allow_partial_retrieval=options.get('allow_partial_retrieval') is not False,
             )
             
             task.check_cancellation('after_retrieval')
@@ -2305,6 +2306,9 @@ def process_single_task(task):
                 task.add_log('Process successful, generating results...')
 
                 # 部分序列转换失败时显性提示（失败序列已按隐私策略丢弃，不随 zip 交付）
+                if results.get('retrieval', {}).get('ct_count_discrepancies'):
+                    task.add_log('Verified continuous CT differs from the PACS index count. See retrieval-warning.json.',
+                                 'warning')
                 if results.get('conversion_errors'):
                     failed_series = results['conversion_errors']
                     task.add_log(
@@ -2569,7 +2573,7 @@ def process_batch_task(task):
                     min_series_files=min_series_files,
                     exclude_derived=exclude_derived,
                     derived_keywords=derived_keywords, series_metadata=series_metadata,
-                    **({'allow_partial_retrieval': True} if options.get('allow_partial_retrieval') is True else {}),
+                    allow_partial_retrieval=options.get('allow_partial_retrieval') is not False,
                 )
 
                 if not result or not result.get('success'):
@@ -2607,6 +2611,9 @@ def process_batch_task(task):
                 if notice:
                     result['retrieval_notice'] = _retrieval_notice(result)
                     task.add_log(f"{accno}: Complete ({notice['verified']}/{notice['total']})", 'warning')
+                if result.get('retrieval', {}).get('ct_count_discrepancies'):
+                    task.add_log(f'{accno}: Verified continuous CT differs from the PACS index count. '
+                                 'See retrieval-warning.json.', 'warning')
                 if result.get('conversion_errors'):
                     task.add_log(f"{accno}: {len(result['conversion_errors'])} series failed conversion", 'warning')
                 elif not notice and result.get('retrieval', {}).get('index_excluded_instances'):

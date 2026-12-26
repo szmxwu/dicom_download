@@ -236,7 +236,8 @@ def _cache_operation_guard(func):
 
 def _verify_receipt(summary):
     # Do not infer retrieval success from a directory or a readable ZIP.
-    if not isinstance(summary, dict) or summary.get('index_excluded_instances', 0):
+    if (not isinstance(summary, dict) or summary.get('index_excluded_instances', 0)
+            or summary.get('ct_count_discrepancies')):
         return False
     # Acquisition grouping can reject a series whose archived headers need
     # further review. Keep any delivered ZIP, but do not reuse it on resubmission.

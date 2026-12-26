@@ -160,7 +160,7 @@ def test_partial_move_never_passes_or_enters_conversion(pacs, failure, tmp_path)
     if failure == 'duplicate':
         pacs.plan[1]['NumberOfSeriesRelatedInstances'] = 2
     pacs.behavior = move
-    assert not pacs.fetch()
+    assert not pacs.fetch(allow_partial_retrieval=False)
     stats = pacs.client.download_stats
     assert (stats.total_series, stats.completed_series, stats.failed_series) == (4, 3, 1)
     assert pacs.moves.count((2, 'SERIES')) == 2
@@ -234,7 +234,7 @@ def test_repair_stops_on_failed_image_without_leaking_partial_series(pacs, tmp_p
             yield from pacs.normal(assoc, request, n)
     pacs.behavior = move
     pacs.plan[0]['NumberOfSeriesRelatedInstances'] = 3
-    assert not pacs.fetch()
+    assert pacs.fetch()
     assert len(pacs.accepted) == 3
     assert not list(tmp_path.rglob('001_Test'))
     assert not list(tmp_path.rglob('.receiving-*'))
@@ -256,7 +256,7 @@ def test_missing_number_and_inconsistent_image_index(pacs):
         yield status()
     pacs.behavior = move
     pacs.image_status = 0xA900
-    assert not pacs.fetch()
+    assert pacs.fetch()
     assert len(pacs.accepted) == 3
 
 
@@ -327,7 +327,8 @@ def test_workflow_failure_cannot_leave_a_downloadable_directory(pacs, tmp_path, 
             yield from pacs.normal(assoc, request, n)
     pacs.behavior = move
     pacs.client._process_single_series = lambda *args, **kwargs: {'file_count': 1, 'path': args[0]}
-    result = pacs.client.process_complete_workflow('SYNTHETIC', str(tmp_path), parallel_pipeline=parallel)
+    result = pacs.client.process_complete_workflow('SYNTHETIC', str(tmp_path), parallel_pipeline=parallel,
+                                                  allow_partial_retrieval=False)
     assert not result['success'] and 'incomplete' in result['error']
     assert '0xCC00' in result['error']
     assert result['retrieval']['failed_series'] == 1
@@ -486,7 +487,7 @@ def test_loopback_move_and_store_protocol(tmp_path, monkeypatch, dual, relay_out
         result = client.download_study('SYNTHETIC', str(tmp_path))
         if relay_outage:
             failed = relay_outage == 'persistent'
-            assert bool(result) == (not failed)
+            assert result
             assert relay_connections == [True] * (2 if failed else 1)
             assert calls == [(1, 'SERIES'), (2, 'SERIES'), (2, 'SERIES'), (3, 'SERIES')]
             assert len(list(tmp_path.rglob('*.dcm'))) == (4 if failed else 6)
@@ -599,7 +600,8 @@ def test_repair_budget_applies_across_series(pacs, monkeypatch):
             yield status(0xCC00)
 
     pacs.behavior = move
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert len(pacs.accepted) == 1 and pacs.accepted[0].name.startswith("001_")
     assert pacs.client.download_stats.repaired_series == 1
     assert sum(level == 'IMAGE' for _, level in pacs.moves) == 2
     assert (2, 'IMAGE') not in pacs.moves
@@ -696,11 +698,13 @@ def web(pacs, tmp_path, monkeypatch):
             yield from pacs.normal(assoc, request, n)
 
     def convert(path, folder, fmt, **kw):
-        info = {'path': path, 'file_count': 1}
+        files = list(Path(path).glob('*.dcm'))
+        info = {'path': path, 'file_count': len(files)}
         if folder == pacs.conversion_failure:
             info['conversion_error'] = 'Synthetic conversion failure'
         else:
-            next(Path(path).glob('*.dcm')).unlink()
+            for file in files:
+                file.unlink()
             (Path(path) / 'image.nii.gz').write_bytes(pacs.request.encode())
         return info
 
@@ -751,7 +755,7 @@ def web(pacs, tmp_path, monkeypatch):
 
 def test_web_single_only_queries_once_and_cannot_publish_short_study(web, pacs, tmp_path):
     pacs.failed.add('BAD')
-    task = web('BAD')
+    task = web('BAD', allow_partial_retrieval=False)
     assert task.status == 'failed' and '0xCC00' in task.error
     assert task.retrieval_notice == {'verified': 1, 'total': 2}
     assert task.log_levels[task.error] == 'warning'
@@ -781,7 +785,7 @@ def test_web_rejects_26_of_27_after_zero_counter_series_and_failed_image(web, pa
                   NumberOfFailedSuboperations=0, NumberOfWarningSuboperations=0), failed
 
     pacs.behavior = move
-    task = web('SYNTHETIC')
+    task = web('SYNTHETIC', allow_partial_retrieval=False)
     assert task.status == 'failed' and '26/27' in task.error
     assert task.retrieval_notice == {'verified': 26, 'total': 27}
     assert pacs.moves == [(1, 'SERIES'), (1, 'SERIES'), (1, 'IMAGE')] + [
@@ -801,7 +805,7 @@ def test_web_rejects_26_of_27_after_zero_counter_series_and_failed_image(web, pa
 def test_batch_publishes_only_complete_studies_and_reuses_the_right_archive(web, pacs):
     import zipfile
     pacs.failed.add('BAD')
-    task = web(['A', 'BAD', 'B', 'A'])
+    task = web(['A', 'BAD', 'B', 'A'], allow_partial_retrieval=False)
     assert task.status == 'completed', task.error
     assert (task.result['total_processed'], task.result['total_failed']) == (2, 1)
     failed, = [r for r in task.result['batch_results'] if not r.get('success')]
@@ -828,7 +832,7 @@ def test_batch_publishes_only_complete_studies_and_reuses_the_right_archive(web,
 
 def test_batch_total_failure_has_no_zip(web, pacs, tmp_path):
     pacs.failed.update(('A', 'B'))
-    task = web(['A', 'B'])
+    task = web(['A', 'B'], allow_partial_retrieval=False)
     assert task.status == 'failed' and task.result['total_failed'] == 2
     assert all(r['retrieval_notice'] == {'verified': 1, 'total': 2}
                for r in task.result['batch_results'])
@@ -852,7 +856,7 @@ def test_web_partial_download_contains_only_verified_series(web, pacs, tmp_path,
     import json
     import zipfile
     pacs.failed.add('BAD')
-    task = web(['BAD', 'GOOD'] if batch else 'BAD', allow_partial_retrieval=True)
+    task = web(['BAD', 'GOOD'] if batch else 'BAD')
     assert task.status == 'completed', task.error
     with zipfile.ZipFile(task.result['result_zip']) as archive:
         assert archive.testzip() is None
@@ -870,15 +874,31 @@ def test_web_partial_download_contains_only_verified_series(web, pacs, tmp_path,
         assert json.loads(archive.read(warning)) == {
             'complete': False, 'verified': 1, 'total': 2, 'omitted_series_positions': [2]}
         assert not any(n.endswith('.dcm') for n in names)
-    second = web('BAD', key='strict')
+    second = web('BAD', key='strict', allow_partial_retrieval=False)
     assert second.status == 'failed' and task.result['result_zip']
 
 
-def test_web_research_cannot_opt_into_partial_retrieval(web, pacs, tmp_path):
-    pacs.failed.add('BAD')
-    task = web('BAD', allow_partial_retrieval=True, research_volumes=True)
-    assert task.status == 'failed'
-    assert not list(tmp_path.rglob('*.zip'))
+@pytest.mark.parametrize('legacy_partial_option', [{}, {'allow_partial_retrieval': False}])
+def test_web_research_packages_verified_volumes(web, pacs, tmp_path, legacy_partial_option):
+    import zipfile
+
+    def move(assoc, request, n):
+        if n == 2:
+            yield status(0xCC00)
+            return
+        for i in range(3):
+            pacs.store(request, i + 1, ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
+                       ImagePositionPatient=[0, 0, i], PixelSpacing=[1, 1])
+        yield status(NumberOfCompletedSuboperations=3)
+    pacs.behavior = move
+    pacs.plan[0]['NumberOfSeriesRelatedInstances'] = 3
+    task = web('BAD', research_volumes=True, **legacy_partial_option)
+    assert task.status == 'completed'
+    assert task.retrieval_notice == {'verified': 1, 'total': 2, 'has_zip': True}
+    assert not list(tmp_path.rglob('retrieval.json'))
+    with zipfile.ZipFile(task.result['result_zip']) as archive:
+        assert '001_Test/image.nii.gz' in archive.namelist()
+        assert 'retrieval-warning.json' in archive.namelist()
 
 
 def test_d24_partial_conversion_cannot_be_cached_as_full_success(web, pacs, tmp_path):
@@ -1049,7 +1069,7 @@ def test_cc00_proven_derived_mr_does_not_lose_eligible_series_or_enter_cache(web
 def test_cc00_required_first_image_still_blocks_26_of_27(web, pacs, tmp_path, kind, exclude):
     plan_27_series(pacs)
     cc00_model(pacs, [kind], fail_study=True, fail_patient=True)
-    task = web('SYNTH', exclude_derived=exclude)
+    task = web('SYNTH', exclude_derived=exclude, allow_partial_retrieval=False)
     assert task.status == 'failed' and '26/27' in task.error
     assert pacs.moves == ([(1, 'SERIES')] * 2 + [(1, 'IMAGE')] * 2
                           + [(n, 'SERIES') for n in range(2, 28)])
@@ -1103,7 +1123,7 @@ def test_a800_mixed_mr_both_models_name_failed_sop_without_store(web, pacs, tmp_
         yield from original(assoc, request, number)
 
     pacs.behavior = move
-    task = web('SYNTH')
+    task = web('SYNTH', allow_partial_retrieval=False)
     assert task.status == 'failed'
     assert pacs.moves == [(1, 'SERIES')] * 2 + [(1, 'IMAGE')] * 2 + [(2, 'SERIES')]
     (first, study), (second, patient) = pacs.models[2:4]
@@ -1122,7 +1142,8 @@ def test_a800_mixed_mr_both_models_name_failed_sop_without_store(web, pacs, tmp_
 def test_cc00_unavailable_patient_move_does_not_change_destination_or_skip_original(pacs,tmp_path):
     cc00_model(pacs, ['MR','SC'], fail_study=True)
     pacs.repair_contexts = [unified.PatientFind]
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert pacs.moves[:3]==[(1,'SERIES'),(1,'SERIES'),(1,'IMAGE')]
     assert pacs.client.download_stats.failed_series==1
     assert not list(tmp_path.rglob('001_Test'))
@@ -1132,7 +1153,8 @@ def test_cc00_unavailable_patient_move_does_not_change_destination_or_skip_origi
 @pytest.mark.parametrize('patient', ['','A*','A?','x y','非默认字符'])
 def test_ambiguous_patient_identifier_never_used_for_queries_or_skipping(pacs,patient):
     cc00_model(pacs,['SC'],patient=patient,fail_study=True)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert len(pacs.image_models)==1 and unified.PatientFind not in pacs.image_models
     assert not any(model==unified.PatientMove for model,_ in pacs.models)
 
@@ -1148,7 +1170,8 @@ def test_metadata_uncertainty_requires_the_object(pacs,change):
         if change=='description':data.SeriesDescription='Unknown'
         if change=='modality':data.Modality='DX'
     cc00_model(pacs,['SC'],alter=alter,fail_study=True,fail_patient=True)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert pacs.moves.count((1,'IMAGE'))==2
     assert pacs.client.download_stats.index_excluded_instances==0
 
@@ -1162,7 +1185,8 @@ def test_identity_conflict_never_certifies_repair(pacs,change):
             if change=='wrong_sop':data.SOPInstanceUID+='0'
             if change=='duplicate':data.SOPInstanceUID=STUDY+'.1.1'
     cc00_model(pacs,['MR','SC'],alter=alter)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert not any(level=='IMAGE' for n,level in pacs.moves)
     assert 'C-FIND' in pacs.client._retrieval_error and 'QA-ID' not in pacs.client._retrieval_error
 
@@ -1178,7 +1202,8 @@ def test_cc00_no_filter_retains_every_object(pacs):
 def test_cc00_retry_budget_prevents_unbounded_patient_root_retry(pacs,monkeypatch):
     monkeypatch.setattr(unified,'MAX_REPAIR_PER_DOWNLOAD',3)
     cc00_model(pacs,['MR','MR'],fail_study=True)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert pacs.moves.count((1,'IMAGE'))==3
     assert pacs.client._repair_requests==3
     assert pacs.client.download_stats.failed_series==1
@@ -1201,7 +1226,8 @@ def test_cc00_wrong_patient_store_is_rejected(pacs,monkeypatch):
             kw['PatientID']='OTHER'
         return store(request,**kw)
     monkeypatch.setattr(pacs,'store',mismatched)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert pacs.stores[0]!=0 and pacs.client.download_stats.failed_series==1
 
 
@@ -1220,7 +1246,8 @@ def test_ambiguous_derived_vm3_is_not_excluded_by_index(pacs):
     def alter(data, model):
         data.ImageType=['DERIVED','SECONDARY','OTHER']
     cc00_model(pacs, ['SC'], alter=alter, fail_study=True, fail_patient=True)
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert pacs.moves.count((1,'IMAGE'))==2
 
 
@@ -1232,7 +1259,8 @@ def test_derived_index_requires_two_empty_series_attempts(pacs):
             assert pacs.store(req)==0
         yield from move(assoc,req,n)
     pacs.behavior = received_first
-    assert not pacs.fetch()
+    assert pacs.fetch()
+    assert all(not path.name.startswith("001_") for path in pacs.accepted)
     assert unified.PatientFind not in pacs.image_models
     assert pacs.client.download_stats.index_excluded_instances==0
 
@@ -1276,7 +1304,7 @@ def test_same_request_with_legacy_zip_rechecks_all_series_and_caches_only_succes
     os.link(archive, historical)
     saved = historical.read_bytes()
     pacs.failed.add(acc)
-    failed = web(request)
+    failed = web(request, allow_partial_retrieval=False)
     assert failed.status == 'failed'
     assert not (failed.result or {}).get('result_zip')
     assert not (root / 'retrieval.json').exists()
@@ -1371,32 +1399,109 @@ def test_primary_auxiliary_in_series_rejects_group_but_secondary_capture_is_sepa
         assert stats.volume_exclusions == {'mixed_or_filtered_frames': 1}
 
 
-@pytest.mark.parametrize('receive_missing', [False, True])
-def test_research_ct_keeps_continuous_split_acquisitions_from_verified_series(pacs, receive_missing):
+@pytest.mark.parametrize('case', ['exact', 'continuous', 'gap', 'repeated_layer', 'different_sops',
+                                 'small_gap', 'missing_final', 'pacs_warning'])
+def test_research_ct_checks_received_grid_before_overriding_pacs_count(pacs, case):
     pacs.client.research_volumes = True
     pacs.plan = pacs.plan[:2]
     for series in pacs.plan:
         series.update(Modality='CT', SeriesDescription='Chest iDose', NumberOfSeriesRelatedInstances=8)
 
     def move(assoc, request, n):
-        count = 7 if receive_missing and n == 2 else 8
+        count = 7 if case != 'exact' and n == 2 else 8
         for i in range(count):
-            pacs.store(request, i + 1, Modality='CT', SOPClassUID=CTImageStorage,
+            level, sop = i, i + 1
+            if n == 2 and i == 4:
+                if case == 'gap':
+                    level = 7
+                elif case == 'repeated_layer':
+                    level = 3
+                elif case == 'different_sops' and pacs.moves.count((2, 'SERIES')) == 2:
+                    sop = 8
+            if n == 2 and case == 'small_gap':
+                level = (i + (i >= 4)) * 0.08
+            pacs.store(request, sop, Modality='CT', SOPClassUID=CTImageStorage,
                        FrameOfReferenceUID='1.2.999.2', ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
-                       ImagePositionPatient=[0, 0, i], PixelSpacing=[1, 1], PhotometricInterpretation='MONOCHROME2',
+                       ImagePositionPatient=[0, 0, level], PixelSpacing=[1, 1], PhotometricInterpretation='MONOCHROME2',
                        AcquisitionNumber=1 if n == 1 else 1 + (i >= 4))
+        if n == 2 and case == 'missing_final':
+            return
+        if n == 2 and case == 'pacs_warning':
+            yield status(0xB000, NumberOfCompletedSuboperations=count, NumberOfFailedSuboperations=1)
+            return
         yield status(NumberOfCompletedSuboperations=count)
 
     pacs.behavior = move
+    pacs.image_status = 0xC000
     result = pacs.fetch(allow_partial_retrieval=True)
     stats = pacs.client.download_stats
-    assert stats.volume_exclusions == {}
-    if receive_missing:
-        assert not result and len(pacs.accepted) == stats.completed_series == 1
-        assert stats.failed_series == 1
+    assert result and stats.volume_exclusions == {}
+    if case == 'continuous':
+        assert len(pacs.accepted) == stats.completed_series == 2
+        assert len(list(pacs.accepted[1].glob('*.dcm'))) == 7
+        assert stats.ct_count_discrepancies == [
+            {'position': 2, 'pacs_series_instances': 8, 'received_instances': 7}]
+        assert 'IMAGE' not in pacs.queries
+    elif case == 'exact':
+        assert len(pacs.accepted) == stats.completed_series == 2
+        assert not stats.ct_count_discrepancies
     else:
-        assert result and len(pacs.accepted) == stats.completed_series == 2
-        assert all(len(list(folder.glob('*.dcm'))) == 8 for folder in pacs.accepted)
+        assert len(pacs.accepted) == stats.completed_series == stats.failed_series == 1
+        assert not stats.ct_count_discrepancies
+
+
+@pytest.mark.parametrize('with_missing_series', [False, True])
+def test_web_ct_with_320_received_of_324_indexed_is_delivered_with_warning(web, pacs, tmp_path,
+                                                                         with_missing_series):
+    import json
+    import zipfile
+    import nibabel as nib
+    import numpy as np
+    from src.core.convert import convert_dicom_to_nifti
+
+    pacs.plan[0].update(Modality='CT', SeriesDescription='Chest', NumberOfSeriesRelatedInstances=324)
+    if not with_missing_series:
+        pacs.plan = pacs.plan[:1]
+
+    def move(assoc, request, n):
+        if n == 2:
+            yield status(0xCC00)
+            return
+        pixels = np.arange(128, dtype='<u2').reshape(8, 16)
+        for i in range(320):
+            pacs.store(request, i + 1, Modality='CT', SOPClassUID=CTImageStorage,
+                       FrameOfReferenceUID='1.2.999.2', ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
+                       ImagePositionPatient=[0, 0, i], PixelSpacing=[1, 1],
+                       PhotometricInterpretation='MONOCHROME2', InstanceNumber=i + 1, SliceThickness=1,
+                       Rows=8, Columns=16, SamplesPerPixel=1, BitsStored=16, HighBit=15, PixelRepresentation=0,
+                       PixelData=(pixels + i * 16).tobytes())
+        yield status(NumberOfCompletedSuboperations=320)
+
+    def convert_folder(path, folder, fmt, **kwargs):
+        files = sorted(str(file) for file in Path(path).glob('*.dcm'))
+        header = unified.pydicom.dcmread(files[0], stop_before_pixels=True)
+        result = convert_dicom_to_nifti(pacs.client, path, folder, files, header, 'CT')
+        if not result['success']:
+            return {'path': path, 'conversion_error': result['error']}
+        return {'path': path, 'file_count': len(files)}
+
+    pacs.behavior = move
+    pacs.client._process_single_series = convert_folder
+    pacs.client._generate_series_preview = lambda *args: None
+    task = web('SYNTHETIC')
+    assert task.status == 'completed', task.error
+    assert len(task.result['series_info']) == 1
+    assert next(iter(task.result['series_info'].values()))['file_count'] == 320
+    with zipfile.ZipFile(task.result['result_zip']) as archive:
+        volume, = [name for name in archive.namelist() if name.endswith('.nii.gz')]
+        assert sorted(nib.load(archive.extract(volume, tmp_path / 'verified')).shape) == [8, 16, 320]
+        warning = json.loads(archive.read('retrieval-warning.json'))
+        assert warning == {
+            'complete': False, 'verified': 1, 'total': 1 + with_missing_series,
+            'omitted_series_positions': [2] if with_missing_series else [],
+            'ct_count_discrepancies': [{'position': 1, 'pacs_series_instances': 324, 'received_instances': 320}],
+        }
+    assert not list(tmp_path.rglob('retrieval.json'))
 
 
 def test_filtered_ct_objects_are_counted_and_audited_separately(pacs, caplog):

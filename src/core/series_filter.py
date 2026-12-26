@@ -417,6 +417,22 @@ class VolumeEvidence:
         return all(math.dist(position, tuple(a + i * d for a, d in zip(start, delta))) <= tolerance
                    for i, position in enumerate(positions))
 
+    def is_continuous_ct_volume(self):
+        """Require one conventional CT grid when only the archive count disagrees."""
+        depth = len(self.planes)
+        if self.reason or self.modality != 'CT' or depth < 3 or self.generic and self.annotated:
+            return False
+        signature = self.planes[0][1]
+        coords = sorted(plane[0] for plane in self.planes)
+        steps = [b - a for a, b in zip(coords, coords[1:])]
+        nominal = median(steps)
+        tolerance = min(max(_POSITION_TOL_MM, nominal * .05), nominal / 4)
+        return (nominal > _POSITION_TOL_MM
+                and all(abs(step - nominal) <= tolerance for step in steps)
+                and all(plane[1] == signature for plane in self.planes)
+                and not self._temporal_exclusion(depth)
+                and self._continuous_ct_grid(depth))
+
     def _temporal_exclusion(self, depth):
         """A mosaic contributes one volume, a classic image contributes one plane."""
         counts = self.time_counts
