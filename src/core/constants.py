@@ -311,7 +311,7 @@ def get_filter_rules_fingerprint():
         'explicit_markers': [_AUX_CHINESE.pattern, _CLINICAL_MAP.pattern, _NEW_SERIES.pattern],
         'plane_tolerance': MR_PLANE_TOLERANCE_DEG,
         'research_volume': RESEARCH_VOLUME_VERSION,
-        'research_grid': 'temporal-maps-csa-ge-separated-phase-v3',
+        'research_grid': 'temporal-maps-csa-ge-separated-phase-ct-single-grid-v4',
         'output_filter': OUTPUT_FILTER_VERSION,
         'qc_profiles': 'explicit-fractional-eadc-discrete-ttp-mask-v2',
         'native_auxiliaries': [_OVERLAY_FILE.pattern, _EQUALIZED_FILE.pattern],

@@ -238,6 +238,11 @@ def _verify_receipt(summary):
     # Do not infer retrieval success from a directory or a readable ZIP.
     if not isinstance(summary, dict) or summary.get('index_excluded_instances', 0):
         return False
+    # Acquisition grouping can reject a series whose archived headers need
+    # further review. Keep any delivered ZIP, but do not reuse it on resubmission.
+    exclusions = summary.get('volume_exclusions', {})
+    if not isinstance(exclusions, dict) or exclusions.get('mixed_acquisition_groups'):
+        return False
     counters = ('total_series', 'completed_series', 'failed_series',
                 'unattempted_series', 'filtered_series', 'stored_instances')
     if any(type(summary.get(key)) is not int or summary[key] < 0 for key in counters):

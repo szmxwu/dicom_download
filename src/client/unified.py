@@ -814,6 +814,9 @@ class DICOMDownloadClient:
                     logger.warning('Series %s attempt %d failed: %s (stored=%d filtered=%d)',
                                    series.get('SeriesNumber'), attempt + 1, failure,
                                    len(received.stored), len(received.filtered))
+                    if received.filter_reasons:
+                        logger.info('Rejected C-STORE objects during failed attempt %d: %s',
+                                    attempt + 1, received.filter_reasons)
                     if receiver.disk_full:
                         raise OSError(28, 'Disk full') from exc
                     if not attempt:
@@ -860,6 +863,9 @@ class DICOMDownloadClient:
                     except Exception as repair_error:
                         if receiver.disk_full:
                             raise OSError(28, 'Disk full') from repair_error
+                        if received.filter_reasons:
+                            logger.info('Rejected C-STORE objects during failed IMAGE repair: %s',
+                                        received.filter_reasons)
                         detail = (str(repair_error) if isinstance(repair_error, RetrievalError)
                                   else type(repair_error).__name__)
                         raise RetrievalError(f'{failure}. IMAGE repair failed ({detail})') from repair_error
@@ -976,6 +982,8 @@ class DICOMDownloadClient:
                         reason = received.exclusion
                         stats.volume_exclusions[reason] = stats.volume_exclusions.get(reason, 0) + 1
                         logger.info('Research volume excluded at series %d (%s)', i, reason)
+                    if received.filter_reasons:
+                        logger.info('Rejected C-STORE objects at verified series %d: %s', i, received.filter_reasons)
                     files = len(received.stored)
                     stats.index_excluded_instances += len(received.index_excluded)
                     if received.index_excluded and not received.stored and not received.filtered:

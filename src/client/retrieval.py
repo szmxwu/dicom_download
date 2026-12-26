@@ -213,6 +213,7 @@ class Received:
     folder: str
     stored: set = field(default_factory=set)
     filtered: set = field(default_factory=set)
+    filter_reasons: dict = field(default_factory=dict)
     index_excluded: set = field(default_factory=set)
     patient_root_instances: int = 0
     duplicates: int = 0
@@ -296,6 +297,10 @@ class StoreReceiver:
                     and reason not in ('secondary_capture', 'segmentation_or_dose', 'non_image')):
                 received.evidence.reason = 'mixed_or_filtered_frames'
             received.filtered.add(sop)
+            if reason.startswith("keyword '"):
+                reason = 'derived_keyword'
+            reason = reason or 'missing_pixel_data'
+            received.filter_reasons[reason] = received.filter_reasons.get(reason, 0) + 1
         else:
             path = os.path.join(received.folder, sop + '.dcm')
             received.size += _save(ds, path, len(received.stored) % 10 == 0, self.critical_gb)

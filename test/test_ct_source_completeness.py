@@ -8,6 +8,7 @@ import pytest
 from pydicom.dataset import Dataset,FileDataset,FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian,CTImageStorage,generate_uid
 from src.core import convert
+from src.core.series_filter import screen_upload
 
 
 @pytest.fixture
@@ -53,6 +54,28 @@ def test_python_ct_complete_source_still_passes(ct,tmp_path):
     client,files,sample=ct
     result=convert.convert_with_python_libs(client,str(tmp_path),'CT',files,sample,'CT')
     assert result['success'] and result['slice_count']==len(files)
+
+
+def test_ct_split_acquisition_passes_screening_and_full_volume_conversion(ct, tmp_path, monkeypatch):
+    from dotenv import load_dotenv
+    from src.client.unified import DICOMDownloadClient
+
+    load_dotenv()
+    client = DICOMDownloadClient()
+    client.research_volumes = True
+    monkeypatch.setattr(client, '_generate_series_preview', lambda *a: None)
+    _, files, _ = ct
+    for i, path in enumerate(files):
+        ds = pydicom.dcmread(path)
+        ds.AcquisitionNumber = 1 + (i >= 2)
+        ds.InstanceNumber = i + 1
+        ds.ImageType = ['ORIGINAL', 'PRIMARY', 'AXIAL']
+        ds.save_as(path)
+    assert not screen_upload(files, research=True)
+    result = convert.convert_dicom_to_nifti(client, str(tmp_path), 'CT', files, pydicom.dcmread(files[0]), 'CT')
+    assert result['success']
+    assert sorted(nib.load(tmp_path / result['output_file']).shape) == [5, 16, 24]
+    assert not list(tmp_path.glob('*.dcm'))
 
 
 @pytest.mark.parametrize('engine',['python','dcm2niix'])

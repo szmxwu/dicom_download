@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from dotenv import load_dotenv
 from pydicom.dataset import Dataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, SecondaryCaptureImageStorage
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, MRImageStorage, SecondaryCaptureImageStorage
 
 from src.client import unified
 
@@ -364,6 +364,8 @@ def test_retrieval_cache_rejects_legacy_incomplete_or_interrupted_writes(tmp_pat
     summary = unified.DownloadStats(total_series=1, completed_series=1, stored_instances=1).get_summary()
     assert not cache.save_to_cache(str(source), str(target), archive, str(excel),
                                    retrieval=dict(summary, failed_series=1))
+    assert not cache.save_to_cache(str(source), str(target), archive, str(excel), series_metadata=plan,
+                                   retrieval=dict(summary, volume_exclusions={'mixed_acquisition_groups': 1}))
     assert cache._try_mark_cache_active(str(target))
     try:
         assert not cache.save_to_cache(str(source), str(target), archive, str(excel), retrieval=summary, series_metadata=plan)
@@ -1367,6 +1369,54 @@ def test_primary_auxiliary_in_series_rejects_group_but_secondary_capture_is_sepa
     else:
         assert len(pacs.accepted) == 1 and stats.filtered_instances == 8
         assert stats.volume_exclusions == {'mixed_or_filtered_frames': 1}
+
+
+@pytest.mark.parametrize('receive_missing', [False, True])
+def test_research_ct_keeps_continuous_split_acquisitions_from_verified_series(pacs, receive_missing):
+    pacs.client.research_volumes = True
+    pacs.plan = pacs.plan[:2]
+    for series in pacs.plan:
+        series.update(Modality='CT', SeriesDescription='Chest iDose', NumberOfSeriesRelatedInstances=8)
+
+    def move(assoc, request, n):
+        count = 7 if receive_missing and n == 2 else 8
+        for i in range(count):
+            pacs.store(request, i + 1, Modality='CT', SOPClassUID=CTImageStorage,
+                       FrameOfReferenceUID='1.2.999.2', ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
+                       ImagePositionPatient=[0, 0, i], PixelSpacing=[1, 1], PhotometricInterpretation='MONOCHROME2',
+                       AcquisitionNumber=1 if n == 1 else 1 + (i >= 4))
+        yield status(NumberOfCompletedSuboperations=count)
+
+    pacs.behavior = move
+    result = pacs.fetch(allow_partial_retrieval=True)
+    stats = pacs.client.download_stats
+    assert stats.volume_exclusions == {}
+    if receive_missing:
+        assert not result and len(pacs.accepted) == stats.completed_series == 1
+        assert stats.failed_series == 1
+    else:
+        assert result and len(pacs.accepted) == stats.completed_series == 2
+        assert all(len(list(folder.glob('*.dcm'))) == 8 for folder in pacs.accepted)
+
+
+def test_filtered_ct_objects_are_counted_and_audited_separately(pacs, caplog):
+    pacs.client.research_volumes = True
+    pacs.plan = pacs.plan[:1]
+    pacs.plan[0].update(Modality='CT', SeriesDescription='Chest CT', NumberOfSeriesRelatedInstances=2)
+
+    def move(assoc, request, n):
+        for i in range(2):
+            pacs.store(request, i + 1, Modality='CT', SOPClassUID=CTImageStorage,
+                       SeriesDescription='LOCALIZER')
+        yield status(NumberOfCompletedSuboperations=2)
+
+    pacs.behavior = move
+    with caplog.at_level('INFO', logger='DICOMApp'):
+        assert not pacs.fetch()
+    assert pacs.client.download_stats.completed_series == 1
+    assert pacs.client.download_stats.failed_series == 0
+    assert pacs.client.download_stats.filtered_instances == 2
+    assert "Rejected C-STORE objects at verified series 1: {'role=localizer': 2}" in caplog.text
 
 
 def test_research_mr_query_defers_truncated_descriptor_to_actual_mosaic(pacs):

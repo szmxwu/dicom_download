@@ -13,7 +13,7 @@ import numpy as np
 import pydicom
 import pytest
 from pydicom.dataset import Dataset
-from pydicom.uid import (EnhancedMRImageStorage, MRImageStorage, SecondaryCaptureImageStorage,
+from pydicom.uid import (CTImageStorage, EnhancedMRImageStorage, MRImageStorage, SecondaryCaptureImageStorage,
                          SegmentationStorage, MultiFrameTrueColorSecondaryCaptureImageStorage)
 
 from src.client.unified import DICOMDownloadClient
@@ -123,6 +123,53 @@ def test_explicit_groups_complementary_holes_are_not_one_volume():
     assert check(mr(i, EchoTime=5 if i == 2 else 15) for i in range(6)) == 'mixed_or_partial_volume'
     assert check(mr(i) for i in [0, 1, 3, 4]) == 'nonuniform_spacing'
     assert check(mr(0) for _ in range(15)) == 'single_spatial_position'
+
+
+def ct_grid(positions):
+    return [mr(i, Modality='CT', SOPClassUID=CTImageStorage, SeriesDescription='Chest iDose',
+               FrameOfReferenceUID='1.2.3', SliceThickness=1, ConvolutionKernel='B',
+               PhotometricInterpretation='MONOCHROME2',
+               ImagePositionPatient=[0.2 * z, 0, z], AcquisitionNumber=1 + (i >= len(positions) // 2))
+            for i, z in enumerate(positions)]
+
+
+@pytest.mark.parametrize('depth', [71, 472])
+def test_ct_split_acquisition_is_one_physical_grid(depth):
+    headers = ct_grid(list(range(depth)))
+    assert not check(headers[1::2] + headers[::2])
+    for ds in headers:
+        ds.Modality, ds.SOPClassUID = 'MR', MRImageStorage
+        ds.ImagePositionPatient[0] = 0
+    assert check(headers) == 'mixed_acquisition_groups'
+
+
+@pytest.mark.parametrize('change', ['offset', 'reversed_axes', 'kernel', 'energy', 'missing_spacing',
+                                    'missing_reference', 'missing_level', 'coarse_grid', 'overlap',
+                                    'different_temporal_positions'])
+def test_ct_acquisition_relaxation_requires_one_corroborated_grid(change):
+    positions = {'missing_level': [0, 1, 2, 4, 5, 6], 'coarse_grid': [0, 2, 4, 6, 8, 10],
+                 'overlap': [0, 1, 2, 2, 3, 4]}.get(change, list(range(6)))
+    headers = ct_grid(positions)
+    if change == 'coarse_grid':
+        for ds in headers:
+            ds.SpacingBetweenSlices = 1
+    for ds in headers[3:]:
+        if change == 'offset':
+            ds.ImagePositionPatient[0] += 1
+        elif change == 'reversed_axes':
+            ds.ImageOrientationPatient = [-1, 0, 0, 0, -1, 0]
+        elif change == 'kernel':
+            ds.ConvolutionKernel = 'C'
+        elif change == 'energy':
+            ds.MultienergyCTAcquisition = 'YES'
+        elif change == 'missing_spacing':
+            del ds.PixelSpacing
+        elif change == 'missing_reference':
+            del ds.FrameOfReferenceUID
+    if change == 'different_temporal_positions':
+        for ds in headers:
+            ds.TemporalPositionIdentifier = ds.AcquisitionNumber
+    assert check(headers)
 
 
 def test_complex_localizer_not_identifiable_by_first_image_or_count():

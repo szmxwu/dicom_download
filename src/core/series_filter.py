@@ -1,6 +1,7 @@
 """Instance and spatial eligibility checks. No pixel reads, no persistent patient data."""
 from __future__ import annotations
 
+import logging
 import math
 import struct
 from collections import Counter, defaultdict
@@ -8,7 +9,7 @@ from dataclasses import dataclass, field
 from statistics import median
 
 import pydicom
-from pydicom.uid import SecondaryCaptureImageStorage
+from pydicom.uid import CTImageStorage, SecondaryCaptureImageStorage
 
 from src.core.constants import (
     MR_PLANE_TOLERANCE_DEG, XRAY_DERIVED_TOLERANT_MODALITIES, auxiliary_role,
@@ -28,6 +29,7 @@ _QUANTITATIVE_MAPS = frozenset({'ADC', 'EADC', 'CBF', 'RCBF', 'CBV', 'RCBV',
                                 'MTT', 'TTP', 'TMAX', 'T1MAP', 'T2MAP'})
 _MIN_DOT = math.cos(math.radians(MR_PLANE_TOLERANCE_DEG))
 _POSITION_TOL_MM = 0.05
+logger = logging.getLogger('DICOMApp')
 
 
 def _positive_int(value):
@@ -212,6 +214,10 @@ class VolumeEvidence:
     mosaic_order: list = field(default_factory=list)
     depth: int = 0
     planes: list = field(default_factory=list)
+    ct_grid: tuple = ()
+    ct_grid_compatible: bool = True
+    ct_positions: list = field(default_factory=list)
+    ct_declared_step: float | None = None
     annotated: bool = False
     generic: bool = False
 
@@ -348,6 +354,8 @@ class VolumeEvidence:
                     self.reason = 'mixed_in_plane_positions'
                     return
                 self.origin = origin
+            elif self.ct_grid_compatible:
+                self._add_ct_plane(ds, position, orientation, pixel_spacing, reference, shared, frames)
             echo = _frame_value(ds, frame, shared, 'EchoTime')
             component = _frame_value(ds, frame, shared, 'ComplexImageComponent')
             # Use actual grouping fields when supplied. AcquisitionNumber is
@@ -358,6 +366,56 @@ class VolumeEvidence:
                    str(gradient or ''), str(getattr(ds, 'EchoNumbers', '') or ''), tuple(image_type[2:]))
             order = (instance or 0, index) if instance is not None or frames else None
             self.planes.append((_dot(position, self.normal), key, acquisition, order))
+
+    def _add_ct_plane(self, ds, position, orientation, pixel_spacing, reference, shared, frames):
+        # Conventional CT can change AcquisitionNumber within one helical stack.
+        # Require the same signed pixel axes and reconstruction before allowing it.
+        photometric = str(getattr(ds, 'PhotometricInterpretation', '')).strip().upper()
+        if (str(getattr(ds, 'SOPClassUID', '')) != CTImageStorage or shared is not None or frames
+                or pixel_spacing is None or not reference or photometric not in {'MONOCHROME1', 'MONOCHROME2'}
+                or str(getattr(ds, 'MultienergyCTAcquisition', '')).strip().upper() not in {'', 'NO'}):
+            self.ct_grid_compatible = False
+            return
+        axes = _vector(orientation, 6)
+        reconstruction = (photometric,
+                          *(parse_multivalue(getattr(ds, name, None)) for name in (
+                              'ConvolutionKernel', 'ReconstructionAlgorithm', 'ContrastBolusAgent', 'RescaleType')),
+                          getattr(ds, 'SliceThickness', None), getattr(ds, 'KVP', None))
+        if self.ct_grid:
+            first_axes, first_spacing, first_reconstruction = self.ct_grid
+            if (any(abs(a - b) > .001 for a, b in zip(axes, first_axes))
+                    or any(not math.isclose(a, b, rel_tol=.001)
+                           for a, b in zip(self.spacing, first_spacing))
+                    or reconstruction != first_reconstruction):
+                self.ct_grid_compatible = False
+                return
+        else:
+            self.ct_grid = (axes, self.spacing, reconstruction)
+        spacing = _vector([getattr(ds, 'SpacingBetweenSlices', None)], 1)
+        if spacing and spacing[0]:
+            spacing = abs(spacing[0])
+            if self.ct_declared_step and not math.isclose(
+                    self.ct_declared_step, spacing, rel_tol=.05, abs_tol=_POSITION_TOL_MM):
+                self.ct_grid_compatible = False
+                return
+            self.ct_declared_step = self.ct_declared_step or spacing
+        self.ct_positions.append(position)
+
+    def _continuous_ct_grid(self, depth):
+        if not self.ct_grid_compatible or len(self.ct_positions) != depth:
+            return False
+        positions = sorted(self.ct_positions, key=lambda position: _dot(position, self.normal))
+        start, end = positions[0], positions[-1]
+        delta = tuple((b - a) / (depth - 1) for a, b in zip(start, end))
+        step = _dot(delta, self.normal)
+        if self.ct_declared_step and not math.isclose(
+                step, self.ct_declared_step, rel_tol=.05, abs_tol=_POSITION_TOL_MM):
+            return False
+        # An affine grid can have a linear in-plane shift (gantry tilt). A
+        # jump between parallel stacks or a change in tilt breaks that grid.
+        tolerance = max(_POSITION_TOL_MM, step * .05)
+        return all(math.dist(position, tuple(a + i * d for a, d in zip(start, delta))) <= tolerance
+                   for i, position in enumerate(positions))
 
     def _temporal_exclusion(self, depth):
         """A mosaic contributes one volume, a classic image contributes one plane."""
@@ -416,8 +474,14 @@ class VolumeEvidence:
         temporal_reason = self._temporal_exclusion(self.depth)
         if temporal_reason:
             return temporal_reason
+        ct_split = False
         for group in groups.values():
             reason = _group_exclusion(group, self.depth)
+            if (reason == 'mixed_acquisition_groups' and self.modality == 'CT'
+                    and len(groups) == 1 and len(group) == self.depth
+                    and self._continuous_ct_grid(self.depth)):
+                ct_split = True
+                continue
             if reason:
                 return reason
         if self.generic and self.annotated and len(coords) <= 4:
@@ -428,6 +492,8 @@ class VolumeEvidence:
             return 'missing_spatial_positions'
         if any(abs(s - step) > max(_POSITION_TOL_MM, step * .05) for s in steps):
             return 'nonuniform_spacing'
+        if ct_split:
+            logger.info('Research CT single grid accepted across acquisition numbers: %d planes', self.depth)
         return ''
 
 
